@@ -1,0 +1,16 @@
+[Unit]
+# The scaler base for the loaded core (bm25-scaler-base.py). Ruben Aparicio (@raparici).
+# The unit's name is an interface: Main and de25-load-core restart it after every core load.
+Description=Scaler frame-memory base for the loaded core
+After=local-fs.target de25-core-load.service
+Before=mister.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/bm25-scaler-base.py
+StandardOutput=append:/tmp/fb_setup.log
+StandardError=append:/tmp/fb_setup.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bryan Chan Jia Ching <bryan.chan@altera.com>
+Date: Mon, 23 Feb 2026 22:41:45 +0800
+Subject: [PATCH 03/10] fix(altera & intel) : Fixed hotplugging single CPU
+ timeout issue
+
+In a previous fix, d-cache flushing and i-cache invalidating was
+introduced, upon a single CPU power off. This was to prevent refilling
+and gibberish data in the cache after CPU revival.
+
+However, L3 d-cache flushing is taking too long time and not necessary
+for a single CPU power off ( as there are still other CPUs running, and
+CPU0 cannot be hotplugged). Removing the L3 d-cache flushing is fixing
+the issue, while not breaking the previous fix.
+
+Signed-off-by: Bryan Chan Jia Ching <bryan.chan@altera.com>
+(cherry picked from commit 9a28c814284213443fa693505df94112778046ed)
+
+---
+ plat/intel/soc/common/socfpga_psci.c | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/plat/intel/soc/common/socfpga_psci.c b/plat/intel/soc/common/socfpga_psci.c
+index 92d5a95ed..eac3b274e 100644
+--- a/plat/intel/soc/common/socfpga_psci.c
++++ b/plat/intel/soc/common/socfpga_psci.c
+@@ -123,10 +123,6 @@ void socfpga_pwr_domain_off(const psci_power_state_t *target_state)
+ 		VERBOSE("%s: target_state->pwr_domain_state[%lu]=%x\n",
+ 			__func__, i, target_state->pwr_domain_state[i]);
+ 
+-#if PLATFORM_MODEL == PLAT_SOCFPGA_AGILEX5
+-	flush_l3_dcache();
+-#endif
+-
+ 	/* Prevent interrupts from spuriously waking up this cpu */
+ #ifdef GICV3_SUPPORT_GIC600
+ 	gicv3_cpuif_disable(plat_my_core_pos());

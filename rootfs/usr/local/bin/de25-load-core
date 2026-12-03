@@ -1,0 +1,68 @@
+#!/bin/sh
+# de25-load-core [--boot] <name|/path.rbf> — the unicore core loader (ADR-001).
+# Interactive mode: full swap (stop Main, load, restart fb, start Main).
+# --boot mode: ONLY the overlay load. This runs from a oneshot ordered
+#   Before=mister-fb/mister; calling systemctl on units ordered AFTER us deadlocks the boot
+#   (systemd queues them until we exit, we wait for them). At boot, ordering does the rest.
+# `fpga0/state == operating` is NOT evidence of a load — the state is
+#   stale from the previous one, so a rejected overlay (a dtbo compiled with `dtc -@`, kernel
+#   -22 "symbols in overlay, but not in live tree") still printed "OK". Success now needs all
+#   three: the dtbo write accepted, the overlay's status "applied", and a NEW
+#   `fpga_manager fpga0: writing` line in dmesg (compared against the last one before we start).
+# BOOT-ONCE: `echo <name> > /etc/de25-next-core` makes the NEXT boot load
+#   that core instead of /etc/de25-default-core — once. The request is removed and synced BEFORE
+#   the load, so a core that wedges the boot costs one power-cycle and the boot after it is the
+#   default core again; an unproven core never has to become the default to be tried. A request
+#   that cannot be removed, or names no installed core, is ignored (the default is loaded).
+#   The way to change the running core is install + this + REBOOT — a live load out of a
+#   running Minimig took the board down.
+set -e
+BOOT=0; [ "$1" = "--boot" ] && { BOOT=1; shift; }
+N="$1"; [ -n "$N" ] || { echo "usage: de25-load-core [--boot] <name|/path.rbf>"; ls /media/fat/cores/*.rbf 2>/dev/null | sed "s/.*\//  /;s/\.rbf//"; exit 2; }
+ONCE_REQ=/etc/de25-next-core
+if [ "$BOOT" = 1 ] && [ -s "$ONCE_REQ" ]; then
+  ONCE=$(head -n1 "$ONCE_REQ" | tr -d ' \t\r\n')
+  if ! { rm -f "$ONCE_REQ" && sync; }; then echo "boot-once IGNORED: could not remove $ONCE_REQ — loading the default $N"
+  elif [ -f "/media/fat/cores/$ONCE.rbf" ]; then echo "boot-once: $ONCE (the default stays $N; the request is already removed)"; N="$ONCE"
+  else echo "boot-once IGNORED: no such core '$ONCE' — loading the default $N"; fi
+fi
+[ -f "$N" ] && SRC="$N" || SRC="/media/fat/cores/$N.rbf"
+[ -f "$SRC" ] || { echo "no such core: $SRC"; exit 1; }
+OVL=/sys/kernel/config/device-tree/overlays/core
+last_write() { dmesg 2>/dev/null | grep "fpga_manager fpga0: writing" | tail -1 || true; }
+BEFORE=$(last_write)
+[ "$BOOT" = 1 ] || systemctl stop mister.service 2>/dev/null || true
+rmdir /sys/kernel/config/device-tree/overlays/* 2>/dev/null || true
+cp "$SRC" /lib/firmware/de25-core.rbf
+mkdir -p "$OVL"
+if ! cat /lib/firmware/de25-core.dtbo > "$OVL/dtbo"; then
+  echo "load FAILED: the kernel rejected de25-core.dtbo (see dmesg 'OF: overlay'); fabric unchanged ($SRC)"
+  rmdir "$OVL" 2>/dev/null || true
+  exit 1
+fi
+OSTATUS=$(cat "$OVL/status" 2>/dev/null || echo unknown)
+AFTER=$(last_write)
+STATE=$(cat /sys/class/fpga_manager/fpga0/state)
+echo "fpga0: $STATE, overlay: $OSTATUS ($SRC)"
+echo "fpga_manager: ${AFTER:-no 'writing' line in dmesg at all}"
+if [ "$OSTATUS" != applied ] || [ -z "$AFTER" ] || [ "$AFTER" = "$BEFORE" ] || [ "$STATE" != operating ]; then
+  echo "load FAILED: no fresh 'fpga_manager fpga0: writing' line / overlay not applied — the fabric still holds the previous core"
+  exit 1
+fi
+# What the NEXT Main reads, settled BEFORE it is started. Main knows the
+#   core it was restarted for from /tmp/de25-restart-args, which the Main that performed a load
+#   wrote on its way out (de25-mister-main, de25_restart.h). A load made HERE makes that record
+#   wrong, so it goes; the Main we start then finds /tmp/de25-main-started (it is not the first
+#   Main of this boot) and no args, and builds its path from /tmp/de25-current-core — which is
+#   why that file is now written before `systemctl start`, not after it (until today Main only
+#   beat us to it by the `sleep 1` in mister_autostart.sh). Only after a PROVEN load: on any
+#   failure above the fabric still holds the previous core and both files still tell the truth.
+#   Main does not depend on the `rm` (its args carry the core name as a staleness stamp and a
+#   mismatch with de25-current-core is ignored) — this is the same rule stated once more.
+#   In --boot mode the `rm` finds nothing: systemd has just emptied /tmp (tmpfiles.d `D /tmp`).
+basename "$SRC" .rbf > /tmp/de25-current-core
+rm -f /tmp/de25-restart-args
+if [ "$BOOT" = 0 ]; then
+  systemctl restart mister-fb.service; sleep 2; systemctl start mister.service
+fi
+echo "OK: $(basename "$SRC" .rbf) loaded (fresh fpga_manager write, overlay applied)"

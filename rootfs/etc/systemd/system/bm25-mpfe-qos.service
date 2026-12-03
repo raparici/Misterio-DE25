@@ -1,0 +1,14 @@
+[Unit]
+Description=Misterio-DE25: the HPS MPFE NoC QoS -- the f2sdram scan-out (ascal) reads at urgency 3, ahead of the CPUs
+After=local-fs.target
+Before=mister.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/bm25-mpfe-qos.py scanout
+RemainAfterExit=yes
+StandardOutput=append:/tmp/bm25-mpfe-qos.log
+StandardError=append:/tmp/bm25-mpfe-qos.log
+
+[Install]
+WantedBy=multi-user.target

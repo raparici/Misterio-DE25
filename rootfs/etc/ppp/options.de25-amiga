@@ -1,0 +1,20 @@
+# /etc/ppp/options.de25-amiga — pppd options for uartmode 1 (PPP over the Amiga's serial port)
+# on the DE25-Nano. Derived from MiSTer's /media/fat/linux/ppp_options (the DE10 reference,
+# which BigMig for MiSTer keeps): same policy, minus the device/speed lines, which
+# /usr/local/bin/uartmode supplies from Main's /tmp/UART_SPEED. You may override this
+# whole file by placing one at /media/fat/linux/ppp_options, MiSTer-style.
+asyncmap 0
+noauth
+local
+lock
+hide-password
+mru 1500
+mtu 1500
+passive
+silent
+proxyarp
+lcp-echo-interval 30
+lcp-echo-failure 4
+noipx
+crtscts
+debug

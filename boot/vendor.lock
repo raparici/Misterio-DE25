@@ -1,0 +1,4 @@
+# boot: the vendor sources this directory builds on (URL, ref, commit).
+https://github.com/terasic/arm-trusted-firmware de25_nano_revA_v1.0 580dcb5c4
+https://github.com/terasic/u-boot-socfpga de25_nano_revA_v1.0 d0f8813fd6bf8191d49c8b8d2035ffd2ae10c413
+https://developer.arm.com/-/media/Files/downloads/gnu/11.2-2022.02/binrel/gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu.tar.xz 11.2-2022.02

@@ -1,0 +1,20 @@
+[Unit]
+# MiSTer Main on the DE25-Nano. Ruben Aparicio (@raparici).
+# The unit's name is an interface: Main restarts it (systemctl restart mister.service) to finish a core switch,
+# and the platform's tools stop and start it by this name.
+Description=MiSTer Main
+After=local-fs.target network.target de25-core-load.service mister-fb.service
+# Wants, not Requires: restarting or stopping mister-fb (the scaler base) must never stop Main.
+Wants=mister-fb.service
+
+[Service]
+Type=simple
+WorkingDirectory=/media/fat
+ExecStart=/usr/local/bin/bm25-main-run.sh
+Restart=always
+RestartSec=3
+StandardOutput=append:/tmp/mister.log
+StandardError=append:/tmp/mister.log
+
+[Install]
+WantedBy=multi-user.target

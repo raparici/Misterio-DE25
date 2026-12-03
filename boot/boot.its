@@ -1,0 +1,25 @@
+/*
+ * boot.its -- the FIT image source that wraps boot.cmd as the SD card's boot.scr.uimg (a "script" image, U-Boot's
+ * source command runs it). Build: mkimage -f boot.its boot.scr.uimg
+ * Misterio-DE25, Ruben Aparicio (@raparici). GPL-3.0-or-later.
+ */
+/dts-v1/;
+
+/ {
+	description = "Misterio-DE25 boot script";
+
+	images {
+		default = "boot";
+
+		boot {
+			description = "Misterio-DE25: load and start Linux";
+			data = /incbin/("boot.cmd");
+			type = "script";
+			compression = "none";
+
+			hash {
+				algo = "crc32";
+			};
+		};
+	};
+};

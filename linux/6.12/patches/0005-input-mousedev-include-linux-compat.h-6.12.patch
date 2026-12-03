@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 21:14:03 +0000
+Subject: [PATCH 5/5] input: mousedev: include linux/compat.h (6.12)
+
+The MiSTer mousedev uses compat_ptr() in its compat ioctl; on 6.18 the
+declaration arrives through other headers, on 6.12 it does not.
+
+Ruben Aparicio (@raparici).
+---
+ drivers/input/mousedev.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/input/mousedev.c b/drivers/input/mousedev.c
+index d9607fa..27522d7 100644
+--- a/drivers/input/mousedev.c
++++ b/drivers/input/mousedev.c
+@@ -24,6 +24,7 @@
+ #include <linux/device.h>
+ #include <linux/cdev.h>
+ #include <linux/kernel.h>
++#include <linux/compat.h>
+ 
+ MODULE_AUTHOR("Vojtech Pavlik <vojtech@ucw.cz>");
+ MODULE_DESCRIPTION("Mouse (ExplorerPS/2) device interfaces");

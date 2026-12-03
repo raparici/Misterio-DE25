@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 20:55:00 +0100
+Subject: [PATCH 09/10] plat/intel: fix a mailbox out-of-bounds write, and
+ report the reconfiguration wedges
+
+- mailbox_response_parser(): mailbox_get_free_resp_desc() returns MBOX_BUFFER_FULL (-4) on a full
+  queue, but the caller tested "!= -1" and wrote the response header into resp_queue[-4], i.e. into
+  cmd_queue. Any negative index is now "no descriptor" (the path upstream meant: SRS_SYNC_ERROR).
+- One NOTICE line with CIN/COUT/RIN/ROUT, URG, STATUS and both doorbells (and the V3 parser state),
+  printed when the response parser enters the sticky SRS_SYNC_ERROR (once), once per RECONFIG_DATA
+  BUSY streak longer than 2 s (Linux's svc claim loop retries BUSY for ever), and before the PSCI
+  system reset sends REBOOT_HPS.
+- "S2F/LWS2F bridge enable: Timeout hdskack" is printed by four sites, the bridges' enable and
+  disable; a new line says which, with the reset manager's registers.
+Release builds print NOTICE: every new line is on a rare path.
+
+Signed-off-by: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+
+---
+ .../soc/common/include/socfpga_mailbox.h      |  2 +
+ plat/intel/soc/common/soc/socfpga_mailbox.c   | 34 +++++++++++++-
+ .../soc/common/soc/socfpga_reset_manager.c    | 16 +++++++
+ plat/intel/soc/common/socfpga_psci.c          |  9 ++++
+ plat/intel/soc/common/socfpga_sip_svc.c       | 47 +++++++++++++++++++
+ 5 files changed, 106 insertions(+), 2 deletions(-)
+
+diff --git a/plat/intel/soc/common/include/socfpga_mailbox.h b/plat/intel/soc/common/include/socfpga_mailbox.h
+index b854dc9b7..2220e09a8 100644
+--- a/plat/intel/soc/common/include/socfpga_mailbox.h
++++ b/plat/intel/soc/common/include/socfpga_mailbox.h
+@@ -277,6 +277,8 @@ int iterate_resp(uint32_t mbox_resp_len, uint32_t *resp_buf,
+ void mailbox_reset_cold(void);
+ void mailbox_reset_warm(uint32_t reset_type);
+ void mailbox_clear_response(void);
++/* bm25: one NOTICE line with the mailbox FIFOs and doorbells (rare paths only) */
++void bm25_mailbox_dump(const char *why);
+ 
+ int intel_mailbox_get_config_status(uint32_t cmd, bool init_done,
+ 				    uint32_t *err_states);
+diff --git a/plat/intel/soc/common/soc/socfpga_mailbox.c b/plat/intel/soc/common/soc/socfpga_mailbox.c
+index f3e6e411c..1b75a1d33 100644
+--- a/plat/intel/soc/common/soc/socfpga_mailbox.c
++++ b/plat/intel/soc/common/soc/socfpga_mailbox.c
+@@ -47,6 +47,25 @@ static uint8_t async_v1_job_id;
+ static mailbox_payload_t mailbox_resp_payload;
+ static mailbox_container_t mailbox_resp_ctr = {0, 0, &mailbox_resp_payload};
+ 
++/*
++ * bm25 (Ruben Aparicio (@raparici)): the mailbox as the HPS sees it, for the wedges that are
++ * silent in a release build (only NOTICE and ERROR print). CIN/COUT = the command FIFO (equal = drained by the
++ * SDM), RIN/ROUT = the response FIFO. Rare paths only: a line costs ~5 ms at 115200 baud, interrupts masked.
++ */
++void bm25_mailbox_dump(const char *why)
++{
++	NOTICE("bm25: mbox %s: CIN %u COUT %u RIN %u ROUT %u URG 0x%x STATUS 0x%x DB_TO 0x%x DB_FROM 0x%x\n",
++	       why, mmio_read_32(MBOX_OFFSET + MBOX_CIN), mmio_read_32(MBOX_OFFSET + MBOX_COUT),
++	       mmio_read_32(MBOX_OFFSET + MBOX_RIN), mmio_read_32(MBOX_OFFSET + MBOX_ROUT),
++	       mmio_read_32(MBOX_OFFSET + MBOX_URG), mmio_read_32(MBOX_OFFSET + MBOX_STATUS),
++	       mmio_read_32(MBOX_OFFSET + MBOX_DOORBELL_TO_SDM),
++	       mmio_read_32(MBOX_OFFSET + MBOX_DOORBELL_FROM_SDM));
++#if SIP_SVC_V3
++	NOTICE("bm25: mbox %s: v3 resp_state %d next %d curr_di %d\n", why,
++	       (int)mbox_svc.resp_state, (int)mbox_svc.next_resp_state, mbox_svc.curr_di);
++#endif
++}
++
+ static bool is_mailbox_cmdbuf_full(uint32_t cin)
+ {
+ 	uint32_t cout = mmio_read_32(MBOX_OFFSET + MBOX_COUT);
+@@ -1228,9 +1247,13 @@ static void mailbox_response_parser(void)
+ 			rout %= MBOX_RESP_BUFFER_SIZE;
+ 			mmio_write_32(MBOX_OFFSET + MBOX_ROUT, rout);
+ 
+-			/* Allocate a new response descriptor */
++			/*
++			 * Allocate a new response descriptor. bm25 (Ruben Aparicio (@raparici)): a full
++			 * queue returns MBOX_BUFFER_FULL (-4), not -1, and upstream's "!= -1" then wrote the header into
++			 * resp_queue[-4], i.e. into cmd_queue. Any negative index is "no descriptor".
++			 */
+ 			di = mailbox_get_free_resp_desc();
+-			if (di != -1) {
++			if (di >= 0) {
+ 				mbox_svc.curr_di = di;
+ 				mbox_svc.resp_queue[di].header = resp_hdr;
+ 				mbox_svc.resp_queue[di].client_id = MBOX_RESP_CLIENT_ID(resp_hdr);
+@@ -1362,6 +1385,13 @@ static void mailbox_response_parser(void)
+ 
+ 	case SRS_SYNC_ERROR:
+ 	{
++		/*
++		 * bm25 (Ruben Aparicio (@raparici)): the state is sticky (only mailbox_init_v3()
++		 * leaves it) and every SDM response after it is lost; say so once, on the way in, with the FIFOs.
++		 */
++		if (mbox_svc.resp_state != SRS_SYNC_ERROR) {
++			bm25_mailbox_dump("response parser -> SRS_SYNC_ERROR");
++		}
+ 		mbox_svc.resp_state = SRS_SYNC_ERROR;
+ 		INFO("MBOX: Error in response handling\n");
+ 		break;
+diff --git a/plat/intel/soc/common/soc/socfpga_reset_manager.c b/plat/intel/soc/common/soc/socfpga_reset_manager.c
+index a8b54b704..11bd18d27 100644
+--- a/plat/intel/soc/common/soc/socfpga_reset_manager.c
++++ b/plat/intel/soc/common/soc/socfpga_reset_manager.c
+@@ -439,6 +439,10 @@ int socfpga_bridges_enable(uint32_t mask)
+ 
+ 		if (ret < 0) {
+ 			ERROR("S2F bridge enable: Timeout hdskack\n");
++			/* bm25: which of the four sites printing this text it was, and the registers */
++			NOTICE("bm25: S2F hdskack in ENABLE: brg_lst 0x%x BRGMODRST 0x%x HDSKREQ 0x%x HDSKACK 0x%x\n",
++			       brg_lst, mmio_read_32(SOCFPGA_RSTMGR(BRGMODRST)),
++			       mmio_read_32(SOCFPGA_RSTMGR(HDSKREQ)), mmio_read_32(SOCFPGA_RSTMGR(HDSKACK)));
+ 		}
+ 
+ 		/*
+@@ -525,6 +529,10 @@ int socfpga_bridges_enable(uint32_t mask)
+ 
+ 		if (ret < 0) {
+ 			ERROR("LWS2F bridge enable: Timeout hdskack\n");
++			/* bm25: which of the four sites printing this text it was, and the registers */
++			NOTICE("bm25: LWS2F hdskack in ENABLE: brg_lst 0x%x BRGMODRST 0x%x HDSKREQ 0x%x HDSKACK 0x%x\n",
++			       brg_lst, mmio_read_32(SOCFPGA_RSTMGR(BRGMODRST)),
++			       mmio_read_32(SOCFPGA_RSTMGR(HDSKREQ)), mmio_read_32(SOCFPGA_RSTMGR(HDSKACK)));
+ 		}
+ 
+ 		/*
+@@ -906,6 +914,10 @@ int socfpga_bridges_disable(uint32_t mask)
+ 
+ 		if (ret < 0) {
+ 			ERROR("S2F bridge enable: Timeout hdskack\n");
++			/* bm25: upstream's text says "enable" in the disable path too */
++			NOTICE("bm25: S2F hdskack in DISABLE: BRGMODRST 0x%x HDSKREQ 0x%x HDSKACK 0x%x\n",
++			       mmio_read_32(SOCFPGA_RSTMGR(BRGMODRST)), mmio_read_32(SOCFPGA_RSTMGR(HDSKREQ)),
++			       mmio_read_32(SOCFPGA_RSTMGR(HDSKACK)));
+ 		}
+ 
+ 		/*
+@@ -946,6 +958,10 @@ int socfpga_bridges_disable(uint32_t mask)
+ 
+ 		if (ret < 0) {
+ 			ERROR("LWS2F bridge enable: Timeout hdskack\n");
++			/* bm25: upstream's text says "enable" in the disable path too */
++			NOTICE("bm25: LWS2F hdskack in DISABLE: BRGMODRST 0x%x HDSKREQ 0x%x HDSKACK 0x%x\n",
++			       mmio_read_32(SOCFPGA_RSTMGR(BRGMODRST)), mmio_read_32(SOCFPGA_RSTMGR(HDSKREQ)),
++			       mmio_read_32(SOCFPGA_RSTMGR(HDSKACK)));
+ 		}
+ 
+ 		/*
+diff --git a/plat/intel/soc/common/socfpga_psci.c b/plat/intel/soc/common/socfpga_psci.c
+index eac3b274e..167077b67 100644
+--- a/plat/intel/soc/common/socfpga_psci.c
++++ b/plat/intel/soc/common/socfpga_psci.c
+@@ -8,6 +8,7 @@
+ 
+ #include <arch_helpers.h>
+ #include <common/debug.h>
++#include <drivers/console.h>
+ 
+ #ifndef GICV3_SUPPORT_GIC600
+ #include <drivers/arm/gicv2.h>
+@@ -222,6 +223,14 @@ static void __dead2 socfpga_system_reset(void)
+ 	if (intel_rsu_update_address) {
+ 		mailbox_rsu_update(addr_buf);
+ 	} else {
++		/*
++		 * bm25 (Ruben Aparicio (@raparici)): the reset is a REBOOT_HPS through the SDM's
++		 * command FIFO, and this CPU parks in wfi after it whatever happens; when the SDM is wedged
++		 * the board stays up but deaf. Say it here, with the FIFOs, while the MMU is still on.
++		 */
++		NOTICE("bm25: PSCI system reset: REBOOT_HPS to the SDM\n");
++		bm25_mailbox_dump("before REBOOT_HPS");
++		console_flush();
+ #if CACHE_FLUSH
+ 		/*
+ 		 * ATF Flush and Invalidate Caches.
+diff --git a/plat/intel/soc/common/socfpga_sip_svc.c b/plat/intel/soc/common/socfpga_sip_svc.c
+index 91c3171ac..c1cbb7c4e 100644
+--- a/plat/intel/soc/common/socfpga_sip_svc.c
++++ b/plat/intel/soc/common/socfpga_sip_svc.c
+@@ -6,6 +6,7 @@
+  * SPDX-License-Identifier: BSD-3-Clause
+  */
+ 
++#include <arch_helpers.h>
+ #include <assert.h>
+ #include <common/debug.h>
+ #include <common/runtime_svc.h>
+@@ -157,12 +158,51 @@ static int mark_last_buffer_xfer_completed(uint32_t *buffer_addr_completed)
+ 	return -1;
+ }
+ 
++/*
++ * bm25 (Ruben Aparicio (@raparici)): Linux's svc claim loop calls the function below back to
++ * back and retries BUSY for ever, so an SDM that stops completing RECONFIG_DATA wedges the board with nothing on
++ * the console. One NOTICE block per BUSY streak longer than 2 s -- never one per call: a line costs
++ * ~5 ms here with interrupts masked.
++ */
++static uint64_t bm25_busy_since;
++static bool bm25_busy_said;
++
++static void bm25_busy_track(int status, int rd_status, unsigned int rd_len)
++{
++	uint64_t now = read_cntpct_el0();
++
++	if (status != INTEL_SIP_SMC_STATUS_BUSY) {
++		bm25_busy_since = 0U;
++		bm25_busy_said = false;
++		return;
++	}
++	if (bm25_busy_since == 0U) {
++		bm25_busy_since = now;
++		return;
++	}
++	if (bm25_busy_said || ((now - bm25_busy_since) < (2ULL * PLAT_SYS_COUNTER_FREQ_IN_TICKS))) {
++		return;
++	}
++	bm25_busy_said = true;
++	NOTICE("bm25: RECONFIG_DATA BUSY 2 s: last read %d len %u, current_block %d read_block %d "
++	       "max_blocks %d blocks_submitted %u bytes_per_block %u\n", rd_status, rd_len, current_block,
++	       read_block, max_blocks, blocks_submitted, bytes_per_block);
++	for (int i = 0; i < FPGA_CONFIG_BUFFER_SIZE; i++) {
++		NOTICE("bm25: buffer %d: write_requested %u block %d subblocks_sent %d size %d written %d\n", i,
++		       fpga_config_buffers[i].write_requested, fpga_config_buffers[i].block_number,
++		       fpga_config_buffers[i].subblocks_sent, fpga_config_buffers[i].size,
++		       fpga_config_buffers[i].size_written);
++	}
++	bm25_mailbox_dump("RECONFIG_DATA BUSY 2 s");
++}
++
+ static int intel_fpga_config_completed_write(uint32_t *completed_addr,
+ 					uint32_t *count, uint32_t *job_id)
+ {
+ 	uint32_t resp[5];
+ 	unsigned int resp_len = ARRAY_SIZE(resp);
+ 	int status = INTEL_SIP_SMC_STATUS_OK;
++	int rd_status;
+ 	int all_completed = 1;
+ 	*count = 0;
+ 
+@@ -185,11 +225,14 @@ static int intel_fpga_config_completed_write(uint32_t *completed_addr,
+ 		}
+ 	}
+ 
++	rd_status = status;	/* bm25: the mailbox's own answer, before it is folded into OK/BUSY */
++
+ 	if (*count <= 0) {
+ 		if (status != MBOX_NO_RESPONSE &&
+ 			status != MBOX_TIMEOUT && resp_len != 0) {
+ 			mailbox_clear_response();
+ 			request_type = NO_REQUEST;
++			bm25_busy_track(INTEL_SIP_SMC_STATUS_ERROR, rd_status, resp_len);
+ 			return INTEL_SIP_SMC_STATUS_ERROR;
+ 		}
+ 
+@@ -212,9 +255,11 @@ static int intel_fpga_config_completed_write(uint32_t *completed_addr,
+ 	}
+ 
+ 	if (all_completed == 1) {
++		bm25_busy_track(INTEL_SIP_SMC_STATUS_OK, rd_status, resp_len);
+ 		return INTEL_SIP_SMC_STATUS_OK;
+ 	}
+ 
++	bm25_busy_track(status, rd_status, resp_len);
+ 	return status;
+ }
+ 
+@@ -244,6 +289,8 @@ static int intel_fpga_config_start(uint32_t flag)
+ #endif
+ 
+ 	request_type = RECONFIGURATION;
++	bm25_busy_since = 0U;	/* bm25: a new configuration starts a new BUSY streak */
++	bm25_busy_said = false;
+ 
+ 	if (!CONFIG_TEST_FLAG(flag, PARTIAL_CONFIG)) {
+ 		bridge_disable = true;

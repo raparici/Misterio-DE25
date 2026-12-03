@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 19:50:49 +0100
+Subject: [PATCH 08/10] plat/intel: agilex5: drain the console before the clock
+ plan, enter boot mode as the SPL does
+
+The newline of the plan's first NOTICE was still in the UART when its clock left the NoC's PLL and came
+out as one garbled byte; and CTRL read 0 afterwards where the SPL leaves 0x300. console_flush() before
+the switch, and BOOTMODE written with SWCTRLBTCLKEN|SWCTRLBTCLKSEL as U-Boot's clk_basic_init() does.
+
+Signed-off-by: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+
+---
+ plat/intel/soc/agilex5/soc/agilex5_clock_manager.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c b/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
+index 88e0a426a..e46191e70 100644
+--- a/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
++++ b/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
+@@ -10,6 +10,7 @@
+ #include <errno.h>
+ 
+ #include <common/debug.h>
++#include <drivers/console.h>
+ #include <drivers/delay_timer.h>
+ #include <lib/mmio.h>
+ 
+@@ -676,6 +677,9 @@ unsigned int plat_get_syscnt_freq2(void)
+  * board), and puts that tree back if a PLL does not lock. Nothing is printed while the PLLs are
+  * bypassed: the UART's clock comes from the NoC then.
+  */
++/* CTRL's software boot-clock control, as U-Boot's clk-agilex5.c sets it with BOOTMODE */
++#define BM25_CTRL_SWCTRLBTCLKEN		BIT(8)
++#define BM25_CTRL_SWCTRLBTCLKSEL	BIT(9)
+ #define BM25_PLLGLOB_MODCLKDIV_MASK	GENMASK_32(27, 24)
+ #define BM25_PLLGLOB_MODCLKDIV(x)	(((x) << 24) & BM25_PLLGLOB_MODCLKDIV_MASK)
+ #define BM25_FSM_TIMEOUT_US		10000U
+@@ -836,8 +840,12 @@ static int bm25_clk_apply(const struct bm25_clk *c)
+ {
+ 	int ret;
+ 
+-	/* boot mode: everything from the boot clock (the SPL left SWCTRLBTCLKEN/SEL set) */
+-	mmio_setbits_32(CLKMGR(CTRL), CLKMGR_CTRL_BOOTMODE);
++	/*
++	 * boot mode: everything from the boot clock, which the SPL selects in software (the internal
++	 * oscillator); written whole as the SPL does (b99 set BOOTMODE alone and CTRL read 0 afterwards)
++	 */
++	mmio_setbits_32(CLKMGR(CTRL), CLKMGR_CTRL_BOOTMODE | BM25_CTRL_SWCTRLBTCLKEN |
++			BM25_CTRL_SWCTRLBTCLKSEL);
+ 	ret = bm25_wait_fsm();
+ 	if (ret != 0) {
+ 		return ret;
+@@ -943,6 +951,8 @@ void bm25_clock_plan(void)
+ 	}
+ 
+ 	NOTICE("bm25: clock plan: A76 800->1400, A55 800->1250, DSU 533->933 MHz\n");
++	/* the UART's clock leaves the NoC's PLL for the boot clock below: drain it first */
++	console_flush();
+ 	ret = bm25_clk_apply(&plan);
+ 	if (ret != 0) {
+ 		int back = bm25_clk_apply(&spl);

@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 17:56:08 +0100
+Subject: [PATCH 10/10] plat/intel: agilex5: a SiP call to set the Cortex-A76
+ clock at run time
+
+BM25_SIP_SMC_A76_CLOCK (0xC2000B25, SMC64 fast, OEN SiP, outside Intel's V2/V3 command windows):
+x1 = MHz (0 = query, 1400 / 1600 / 1800), x2 = flags (bit 0 = validate only); a0 = the SiP status,
+a1 = the A76 clock read back, a2 = the DSU clock, a3 = the relock in system-counter ticks.
+
+The main PLL alone is re-planned: c3 (the NoC: L4, UART, SD, USB, watchdogs) stays 400 MHz in every row,
+c1 keeps EMAC-B's 400, c2 keeps the DSU at or under its 933 rating (933.33 / 800 / 900); the peripheral
+PLL (the A55s, EMAC-A, PSI, the fabric's user clocks) is never touched. Rows: 1400 = VCO 2800 M 112
+c 2/7/3/7 MODCLKDIV 5 (the rating, what the boot-time plan sets); 1600 = 3200 M 128 c 2/8/4/8
+MODCLKDIV 6; 1800 = 3600 M 144 c 2/9/4/9 MODCLKDIV 6 (overclocks of this part). The sequence is the
+boot plan's main-PLL steps without boot mode. It refuses (REJECTED) unless the main PLL holds one of
+the three rows, restores the previous row and answers ERROR if the PLL does not lock, drains the
+console before the bypass and prints nothing while bypassed. Query and validate never write.
+SIP_SVC_VERSION_MINOR 1 -> 2.
+
+Signed-off-by: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+
+---
+ .../agilex5/include/agilex5_clock_manager.h   |   7 +
+ .../soc/agilex5/soc/agilex5_clock_manager.c   | 233 +++++++++++++++++-
+ .../soc/common/include/socfpga_sip_svc.h      |  12 +-
+ plat/intel/soc/common/socfpga_sip_svc.c       |  13 +
+ 4 files changed, 261 insertions(+), 4 deletions(-)
+
+diff --git a/plat/intel/soc/agilex5/include/agilex5_clock_manager.h b/plat/intel/soc/agilex5/include/agilex5_clock_manager.h
+index c51fb1955..0fcb9bad6 100644
+--- a/plat/intel/soc/agilex5/include/agilex5_clock_manager.h
++++ b/plat/intel/soc/agilex5/include/agilex5_clock_manager.h
+@@ -305,6 +305,13 @@ int config_clkmgr_handoff(handoff *hoff_ptr);
+ uint32_t clkmgr_get_rate(uint32_t clk_id);
+ /* bm25: this speed grade's rated HPS clocks, from BL31 on the boot core */
+ void bm25_clock_plan(void);
++/*
++ * bm25: the A76 clock at run time, BM25_SIP_SMC_A76_CLOCK's service. mhz 0 =
++ * query, 1400 / 1600 / 1800 = re-plan the main PLL; flags bit 0 = validate only. Returns the SiP
++ * status; *a76 and *dsu = the clocks read back (MHz), *ticks = the relock on the system counter.
++ */
++#define BM25_A76_FLAG_VALIDATE		BIT(0)
++int bm25_a76_clock(uint32_t mhz, uint32_t flags, uint32_t *a76, uint32_t *dsu, uint32_t *ticks);
+ 
+ /* PLL configuration data structure in power-down state */
+ typedef struct pll_cfg {
+diff --git a/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c b/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
+index e46191e70..4be3f272b 100644
+--- a/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
++++ b/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
+@@ -8,6 +8,7 @@
+ #include <arch_helpers.h>
+ #include <assert.h>
+ #include <errno.h>
++#include <stdbool.h>
+ 
+ #include <common/debug.h>
+ #include <drivers/console.h>
+@@ -16,6 +17,7 @@
+ 
+ #include "agilex5_clock_manager.h"
+ #include "agilex5_system_manager.h"
++#include "socfpga_sip_svc.h"	/* bm25: the SiP status codes bm25_a76_clock() answers with */
+ #include "socfpga_system_manager.h"
+ 
+ /* Main and Peripheral PLL configurations in Power Down(PD) state. */
+@@ -802,14 +804,15 @@ static int bm25_wait_fsm(void)
+ 	return 0;
+ }
+ 
+-static int bm25_wait_lock(void)
++/* locked = the STAT bits to wait for: both PLLs at boot, the main PLL alone at run time */
++static int bm25_wait_lock(uint32_t locked)
+ {
+ 	uint64_t end = bm25_deadline(BM25_LOCK_TIMEOUT_US);
+ 	unsigned int stable = 0U;
+ 
+ 	/* as wait_pll_lock(): locked on five reads in a row */
+ 	while (stable < 5U) {
+-		if ((mmio_read_32(CLKMGR(STAT)) & CLKMGR_STAT_ALLPLLLOCKED) == CLKMGR_STAT_ALLPLLLOCKED) {
++		if ((mmio_read_32(CLKMGR(STAT)) & locked) == locked) {
+ 			stable++;
+ 		} else {
+ 			stable = 0U;
+@@ -907,7 +910,7 @@ static int bm25_clk_apply(const struct bm25_clk *c)
+ 	mmio_setbits_32(CLKMGR_PERPLL(PLLC2), CLKMGR_PERPLL_PLLCX_EN);
+ 	mmio_setbits_32(CLKMGR_PERPLL(PLLC3), CLKMGR_PERPLL_PLLCX_EN);
+ 
+-	ret = bm25_wait_lock();
++	ret = bm25_wait_lock(CLKMGR_STAT_ALLPLLLOCKED);
+ 	if (ret != 0) {
+ 		return ret;
+ 	}
+@@ -968,3 +971,227 @@ void bm25_clock_plan(void)
+ 	       CLKMGR_PLLM_MDIV(now.p_m), now.p_c[0], now.p_c[1], now.p_c[2], now.p_c[3],
+ 	       now.ctr[BM25_CORE01], mmio_read_32(CLKMGR(STAT)));
+ }
++
++/*
++ * bm25 (Ruben Aparicio (@raparici)): the A76 clock at run time, the
++ * OSD's "Host Speed".
++ *
++ * Main offers three A76 clocks and asks for one through bigmig_amp.ko's SMC, with Emu68 stopped (the
++ * accelerator is relaunched afterwards, at the Amiga's reset). Only the main PLL is re-planned, under
++ * The boot plan's rule: every output but the A76s' keeps its frequency, or, for the DSU, stays under its
++ * rating. c3 (the NoC: L4, UART, SD, USB, the watchdogs) is 400 MHz exactly in every row, c1 keeps
++ * EMAC-B's 400 (its counter /5 = 80 MHz), c2 (the DSU/L3) is 933.33 at 2800 and 800/900 at 3200/3600
++ * (a /3 would exceed the 933 rating). The peripheral PLL -- the A55s, EMAC-A, PSI, the fabric's user
++ * clocks -- is never touched: Linux and Main run through the call at their own speed.
++ *
++ *   MHz   VCO   M    c0  c1  c2  c3  MODCLKDIV
++ *   1400  2800  112  2   7   3   7   5      Bin4's rating: what bm25_clock_plan() sets at every boot
++ *   1600  3200  128  2   8   4   8   6      Bin1/Bin2's ratings: an overclock on this Bin4 part
++ *   1800  3600  144  2   9   4   9   6
++ *
++ * The sequence is bm25_clk_apply()'s for the main PLL alone: bypass (every consumer of the main PLL
++ * runs from the boot clock for the window: the A76s, the DSU, the NoC with the UART, EMAC-B), power
++ * down and reset, the new dividers, power up, membus, clock slices, lock, out of bypass. It does NOT
++ * enter boot mode. UNVERIFIED ASSUMPTION: that a running PLL may be re-planned under bypass alone.
++ * U-Boot's non-EMU path always wraps the plan in BOOTMODE; only its EMU path does the bare
++ * bypass/unbypass, and the DE10's cpufreq driver re-plans a live Cyclone V PLL that way
++ * (bigmig_hostspeed.cpp). The HPS TRM's clock-manager chapter is not in any tree we may read, so the
++ * first board test is the validate flag, then a 1400->1400 re-plan (same values, the path exercised),
++ * then 1600 -- console captured, watchdog armed, then a 30-minute soak. If the PLL does not lock
++ * the previous values are put back the same way and ERROR is returned; if that fails as well the NoC is
++ * left on the boot clock: slow, alive, and the HPS watchdog cold-resets should Linux die. The console
++ * is drained first (a byte in the UART when the NoC leaves the PLL comes out garbled, b99-2); nothing
++ * is printed while bypassed. The system counter is not on the main PLL (the boot-time plan is timed
++ * on it too), so the relock is timed on it and reported in ticks: "well under a millisecond" is a
++ * claim to measure, not to state.
++ *
++ * SMC BM25_SIP_SMC_A76_CLOCK (0xC2000B25: SMC64 fast, OEN SiP, outside Intel's V2/V3 windows):
++ *   x1 = MHz, 0 = query, 1400 / 1600 / 1800 = re-plan; x2 = flags, bit 0 = validate only (no write)
++ *   a0 = INTEL_SIP_SMC_STATUS_OK, REJECTED (an MHz not in the table, or a main PLL that is not one of
++ *        the rows -- the SPL's tree when the boot-time plan was refused, or something nobody planned),
++ *        ERROR (no lock: the previous plan restored, or not)
++ *   a1 = the A76 clock read back (MHz), a2 = the DSU clock (MHz), a3 = the relock in counter ticks
++ * It runs on the calling core (an A55, Linux's) with interrupts masked for the window; cpu3 and the
++ * DSU merely slow with the main PLL. Never persistent: every boot lands on 1400 and Main re-applies
++ * its saved speed at the first launch.
++ */
++struct bm25_main_row {
++	uint32_t mhz, mdiv, c[4], modclkdiv;
++};
++
++static const struct bm25_main_row bm25_main_rows[] = {
++	{ 1400U, 112U, { 2U, 7U, 3U, 7U }, 5U },
++	{ 1600U, 128U, { 2U, 8U, 4U, 8U }, 6U },
++	{ 1800U, 144U, { 2U, 9U, 4U, 9U }, 6U },
++};
++
++/* the main PLL's surroundings as bm25_clock_plan() leaves them: nothing else is re-planned here */
++static bool bm25_main_tree_ok(const struct bm25_clk *c)
++{
++	return (CLKMGR_PLLGLOB_PSRC(c->m_glob) == CLKMGR_PLLGLOB_PSRC_EOSC1) &&
++	       (CLKMGR_PLLGLOB_REFCLKDIV(c->m_glob) == 1U) && (c->m_fdbck == 0U) &&
++	       (c->ctr[BM25_EMACB] == 4U) && (c->ctr[BM25_DSU] == 0U) &&
++	       (c->ctr[BM25_CORE23] == 0U) && (c->ctr[BM25_CORE2] == 0U) &&
++	       (c->ctr[BM25_CORE3] == 0U);
++}
++
++/* the row the main PLL holds now, -1 if none */
++static int bm25_main_row_of(const struct bm25_clk *c)
++{
++	for (unsigned int i = 0U; i < ARRAY_SIZE(bm25_main_rows); i++) {
++		const struct bm25_main_row *r = &bm25_main_rows[i];
++
++		if ((CLKMGR_PLLM_MDIV(c->m_m) == r->mdiv) &&
++		    (c->m_c[0] == r->c[0]) && (c->m_c[1] == r->c[1]) &&
++		    (c->m_c[2] == r->c[2]) && (c->m_c[3] == r->c[3]) &&
++		    (((c->m_glob & BM25_PLLGLOB_MODCLKDIV_MASK) >> 24) == r->modclkdiv)) {
++			return (int)i;
++		}
++	}
++
++	return -1;
++}
++
++static int bm25_main_row_for(uint32_t mhz)
++{
++	for (unsigned int i = 0U; i < ARRAY_SIZE(bm25_main_rows); i++) {
++		if (bm25_main_rows[i].mhz == mhz) {
++			return (int)i;
++		}
++	}
++
++	return -1;
++}
++
++/* cpu2's clock as get_mpu_clk() computes it for core 2, whichever core runs this */
++static uint32_t bm25_a76_mhz(void)
++{
++	uint32_t hz = get_clk_freq(CLKMGR_ALTERA(CORE23CTR), CLKMGR_MAINPLL(PLLC0), CLKMGR_PERPLL(PLLC0));
++
++	hz /= 1U + (mmio_read_32(CLKMGR_ALTERA(CORE2CTR)) & CLKMGR_PLLCX_DIV_MSK);
++	return hz / 1000000U;
++}
++
++static uint32_t bm25_dsu_mhz(void)
++{
++	uint32_t hz = get_clk_freq(CLKMGR_ALTERA(DSUCTR), CLKMGR_MAINPLL(PLLC2), CLKMGR_PERPLL(PLLC2));
++
++	hz /= 1U + (mmio_read_32(CLKMGR_ALTERA(DSUCTR)) & CLKMGR_PLLCX_DIV_MSK);
++	return hz / 1000000U;
++}
++
++/* bm25_clk_apply()'s main-PLL steps, step for step, and nothing of the peripheral PLL or boot mode */
++static int bm25_main_apply(const struct bm25_clk *c)
++{
++	int ret;
++
++	mmio_write_32(CLKMGR_MAINPLL(BYPASS), CLKMGR_MAINPLL_BYPASS_ALL);
++	ret = bm25_wait_fsm();
++	if (ret != 0) {
++		return ret;
++	}
++
++	/* in reset and powered down */
++	mmio_clrbits_32(CLKMGR_MAINPLL(PLLGLOB), CLKMGR_PLLGLOB_PD_MASK | CLKMGR_PLLGLOB_RST_MASK);
++
++	/* powered, still held in reset, while the dividers are written */
++	mmio_write_32(CLKMGR_MAINPLL(PLLGLOB), c->m_glob | CLKMGR_PLLGLOB_PD_MASK);
++	mmio_write_32(CLKMGR_MAINPLL(FDBCK), c->m_fdbck);
++	mmio_write_32(CLKMGR_MAINPLL(VCOCALIB), calc_pll_vcocalibration(c->m_m, c->m_glob));
++	mmio_write_32(CLKMGR_MAINPLL(PLLC0), c->m_c[0]);
++	mmio_write_32(CLKMGR_MAINPLL(PLLC1), c->m_c[1]);
++	mmio_write_32(CLKMGR_MAINPLL(PLLC2), c->m_c[2]);
++	mmio_write_32(CLKMGR_MAINPLL(PLLC3), c->m_c[3]);
++	mmio_write_32(CLKMGR_MAINPLL(PLLM), c->m_m);
++	mmio_write_32(CLKMGR_MAINPLL(NOCCLK), c->m_nocclk);
++	mmio_write_32(CLKMGR_MAINPLL(NOCDIV), c->m_nocdiv);
++
++	/* out of reset, powered up, membus, clock slices on */
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLGLOB), CLKMGR_PLLGLOB_PD_MASK | CLKMGR_PLLGLOB_RST_MASK);
++	bm25_membus_cfg(CLKMGR_MAINPLL_TYPE);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLC0), CLKMGR_MAINPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLC1), CLKMGR_MAINPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLC2), CLKMGR_MAINPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLC3), CLKMGR_MAINPLL_PLLCX_EN);
++
++	ret = bm25_wait_lock(CLKMGR_STAT_MAINPLLLOCKED);
++	if (ret != 0) {
++		return ret;
++	}
++
++	mmio_write_32(CLKMGR_MAINPLL(LOSTLOCK), CLKMGR_XPLL_LOSTLOCK_BYPASSCLEAR);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLGLOB), CLKMGR_XPLLGLOB_CLR_LOSTLOCK_BYPASS);
++
++	mmio_write_32(CLKMGR_MAINPLL(BYPASS), 0U);
++	ret = bm25_wait_fsm();
++	if (ret != 0) {
++		return ret;
++	}
++
++	/* no counter changed: EXTCNTRST stays; no boot mode entered: CTRL stays */
++	mmio_write_32(CLKMGR(INTRCLR), CLKMGR_INTRCLR_MAINLOCKLOST);
++	return 0;
++}
++
++int bm25_a76_clock(uint32_t mhz, uint32_t flags, uint32_t *a76, uint32_t *dsu, uint32_t *ticks)
++{
++	struct bm25_clk cur, next;
++	const struct bm25_main_row *r;
++	int row, want, ret;
++	uint64_t t0;
++
++	*ticks = 0U;
++	bm25_clk_read(&cur);
++	*a76 = bm25_a76_mhz();
++	*dsu = bm25_dsu_mhz();
++
++	row = bm25_main_tree_ok(&cur) ? bm25_main_row_of(&cur) : -1;
++	if (mhz == 0U) {
++		return (row < 0) ? INTEL_SIP_SMC_STATUS_REJECTED : INTEL_SIP_SMC_STATUS_OK;
++	}
++
++	want = bm25_main_row_for(mhz);
++	if ((row < 0) || (want < 0)) {
++		NOTICE("bm25: A76 %u MHz REJECTED: main M %u c %u/%u/%u/%u MODCLKDIV %u, "
++		       "EMACBCTR %u, DSU/CORE23/2/3 CTR %x/%x/%x/%x\n",
++		       mhz, CLKMGR_PLLM_MDIV(cur.m_m), cur.m_c[0], cur.m_c[1], cur.m_c[2], cur.m_c[3],
++		       (cur.m_glob & BM25_PLLGLOB_MODCLKDIV_MASK) >> 24, cur.ctr[BM25_EMACB],
++		       cur.ctr[BM25_DSU], cur.ctr[BM25_CORE23], cur.ctr[BM25_CORE2], cur.ctr[BM25_CORE3]);
++		return INTEL_SIP_SMC_STATUS_REJECTED;
++	}
++	if ((flags & BM25_A76_FLAG_VALIDATE) != 0U) {
++		return INTEL_SIP_SMC_STATUS_OK;
++	}
++
++	r = &bm25_main_rows[want];
++	next = cur;
++	next.m_glob = (cur.m_glob & ~BM25_PLLGLOB_MODCLKDIV_MASK) | BM25_PLLGLOB_MODCLKDIV(r->modclkdiv);
++	next.m_m = (cur.m_m & ~CLKMGR_PLLM_MDIV_MASK) | r->mdiv;
++	next.m_c[0] = r->c[0];
++	next.m_c[1] = r->c[1];
++	next.m_c[2] = r->c[2];
++	next.m_c[3] = r->c[3];
++
++	NOTICE("bm25: A76 %u -> %u MHz: main PLL VCO %u, c %u/%u/%u/%u, MODCLKDIV %u\n",
++	       *a76, mhz, 25U * r->mdiv, r->c[0], r->c[1], r->c[2], r->c[3], r->modclkdiv);
++	/* the UART's clock leaves the NoC's PLL for the boot clock below: drain it first */
++	console_flush();
++	t0 = read_cntpct_el0();
++	ret = bm25_main_apply(&next);
++	*ticks = (uint32_t)(read_cntpct_el0() - t0);
++	if (ret != 0) {
++		int back = bm25_main_apply(&cur);
++
++		*a76 = bm25_a76_mhz();
++		*dsu = bm25_dsu_mhz();
++		NOTICE("bm25: A76 re-plan FAILED (%d); the previous plan put back (%d): A76 %u, DSU %u MHz, "
++		       "STAT %x\n", ret, back, *a76, *dsu, mmio_read_32(CLKMGR(STAT)));
++		return INTEL_SIP_SMC_STATUS_ERROR;
++	}
++
++	*a76 = bm25_a76_mhz();
++	*dsu = bm25_dsu_mhz();
++	NOTICE("bm25: A76 now %u MHz, DSU %u MHz, relock %u ticks = %u us, STAT %x\n",
++	       *a76, *dsu, *ticks, *ticks / PLAT_SYS_COUNTER_FREQ_IN_MHZ, mmio_read_32(CLKMGR(STAT)));
++	return INTEL_SIP_SMC_STATUS_OK;
++}
+diff --git a/plat/intel/soc/common/include/socfpga_sip_svc.h b/plat/intel/soc/common/include/socfpga_sip_svc.h
+index 31782648c..6422a2faf 100644
+--- a/plat/intel/soc/common/include/socfpga_sip_svc.h
++++ b/plat/intel/soc/common/include/socfpga_sip_svc.h
+@@ -167,6 +167,15 @@
+ /* Non-mailbox SMC Call */
+ #define INTEL_SIP_SMC_SVC_VERSION					0xC2000200
+ 
++/*
++ * bm25 (Ruben Aparicio (@raparici)): the A76 clock at run time, Main's "Host Speed".
++ * SMC64 fast, OEN SiP; command 0x0B25 is outside Intel's V2 (0x400-0x4FF) and V3 (0xC8-0x1F4) windows
++ * and no Intel FID uses it, so it lands in sip_smc_handler_v1(). x1 = MHz (0 query, 1400/1600/1800),
++ * x2 = flags (bit 0 validate only); a0 = status, a1 = A76 MHz read back, a2 = DSU MHz, a3 = relock
++ * ticks. Mirrored, value for value, by bigmig_amp.h (the kernel module's UAPI). See bm25_a76_clock().
++ */
++#define BM25_SIP_SMC_A76_CLOCK						0xC2000B25
++
+ /**
+  * SMC SiP service function identifier for version 2
+  * Command code from 0x400 ~ 0x4FF
+@@ -196,8 +205,9 @@
+ #define SIP_SVC_VERSION_MAJOR						3
+ /*
+  * Increase if there is new SMC function ID being added
++ * bm25: 1 -> 2 for BM25_SIP_SMC_A76_CLOCK; the console banner is the real stamp of a build
+  */
+-#define SIP_SVC_VERSION_MINOR						1
++#define SIP_SVC_VERSION_MINOR						2
+ 
+ 
+ /* Structure Definitions */
+diff --git a/plat/intel/soc/common/socfpga_sip_svc.c b/plat/intel/soc/common/socfpga_sip_svc.c
+index c1cbb7c4e..a14d51768 100644
+--- a/plat/intel/soc/common/socfpga_sip_svc.c
++++ b/plat/intel/soc/common/socfpga_sip_svc.c
+@@ -20,6 +20,9 @@
+ #include "socfpga_reset_manager.h"
+ #include "socfpga_sip_svc.h"
+ #include "socfpga_system_manager.h"
++#if PLATFORM_MODEL == PLAT_SOCFPGA_AGILEX5
++#include "agilex5_clock_manager.h"	/* bm25: bm25_a76_clock(), BM25_SIP_SMC_A76_CLOCK's service */
++#endif
+ 
+ /* Total buffer the driver can hold */
+ #define FPGA_CONFIG_BUFFER_SIZE 4
+@@ -2260,6 +2263,16 @@ uintptr_t sip_smc_handler_v1(uint32_t smc_fid,
+ 		status = intel_sdm_safe_inject_seu_err((uint32_t *)&x1, (uint32_t)x2);
+ 		SMC_RET1(handle, status);
+ 
++#if PLATFORM_MODEL == PLAT_SOCFPGA_AGILEX5
++	case BM25_SIP_SMC_A76_CLOCK: {
++		/* bm25: the A76 clock from Main's OSD, see bm25_a76_clock() */
++		uint32_t a76 = 0U, dsu = 0U, ticks = 0U;
++
++		status = bm25_a76_clock((uint32_t)x1, (uint32_t)x2, &a76, &dsu, &ticks);
++		SMC_RET4(handle, status, a76, dsu, ticks);
++	}
++#endif
++
+ 	case INTEL_SIP_SMC_ATF_BUILD_VER:
+ 		SMC_RET4(handle, INTEL_SIP_SMC_STATUS_OK, VERSION_MAJOR,
+ 			 VERSION_MINOR, VERSION_PATCH);

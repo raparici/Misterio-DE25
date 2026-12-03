@@ -1,0 +1,121 @@
+#!/bin/bash
+# uartmode <mode> — the DE25 implementation of MiSTer's UART-mode switch (framework gap #11).
+#
+# Ruben Aparicio (@raparici). Written for Ubuntu 22.04 on the DE25-Nano, honouring
+# the contract Main_MiSTer (user_io.cpp SetUARTMode / GetUARTMode) has with the MiSTer rootfs
+# script of the same name, which we do not have the source of on this board:
+#
+#   * Main calls `uartmode <mode>` via system() after writing /tmp/UART_SPEED (baud) and
+#     /tmp/CORENAME. Modes: 0 none · 1 PPP · 2 console · 3 MIDI · 4 MidiLink-TCP · 5 MidiLink-UDP
+#     · 6 MidiLink-USB-serial.
+#   * Main learns the ACTIVE mode back by stat()ing the marker files /tmp/uartmode1..6, so the
+#     marker is created only when the mode really came up, and every call clears the old one.
+#   * The core side is Main's business (UIO_SET_UART); this script only owns the Linux end.
+#
+# THE DEVICE. On the DE10 the Amiga's serial port is the HPS UART1 routed into the fabric,
+# /dev/ttyS1. On the DE25 it is a 16550-compatible soft UART in the core (de25_uart16550.sv) at
+# LW-bridge offset 0x1_0300, declared by the core overlay as serial@20010300 (ns16550a). Its tty
+# name is NOT assumed: it is resolved from sysfs, so it survives a different 8250 line number.
+#
+# MODES IMPLEMENTED HERE with stock Ubuntu tools: 0, 1 (pppd), 2 (agetty). Modes 3-6 need the
+# MiSTer `midilink` daemon (bbond007/MiSTer_MidiLink), which is not built for this board yet:
+# they fail loudly and leave no marker, so the OSD keeps showing "None".
+#
+# Options you may tune live on the card (no rebuild): /media/fat/linux/ppp_options (pppd
+# options, MiSTer layout — the device and speed lines are supplied here, do not put them in
+# the file) and /media/fat/linux/ppp_ips ("local:remote", default derived from eth0).
+
+set -u
+MODE="${1:-0}"
+LOG=/tmp/uartmode.log
+STATE=/tmp/uartmode.state          # "<mode> <pid> <tty>" of what we started
+UART_MMIO=0x20010300               # the soft UART's LW-bridge address (de25_lwh2f_periph.sv)
+SPEED="$(cat /tmp/UART_SPEED 2>/dev/null || echo 115200)"
+case "$SPEED" in ''|*[!0-9]*) SPEED=115200 ;; esac
+
+log() { echo "$(date '+%H:%M:%S') uartmode: $*" >> "$LOG"; }
+
+# The 8250 driver parks every ttyS under the one serial8250 platform device
+# (/sys/bus/platform/devices/20010300.serial has no tty/ subdir; the port shows up as
+# "20010300.serial: ttyS1 at MMIO 0x20010300 … is a 16550A"). serial_core exports each line's
+# iomem_base in sysfs, so the port is found by ADDRESS, never by an assumed line number.
+find_tty() {
+    local t base
+    for t in /sys/class/tty/ttyS*; do
+        base="$(cat "$t/iomem_base" 2>/dev/null)" || continue
+        [ "$base" = "$UART_MMIO" ] && { echo "/dev/$(basename "$t")"; return 0; }
+    done
+    return 1
+}
+
+stop_current() {
+    # kill only what THIS script started (recorded pid), never a stray getty on the console
+    if [ -f "$STATE" ]; then
+        read -r omode opid otty < "$STATE"
+        if [ -n "${opid:-}" ] && kill -0 "$opid" 2>/dev/null; then
+            kill "$opid" 2>/dev/null; sleep 0.3
+            kill -9 "$opid" 2>/dev/null
+            log "stopped mode $omode (pid $opid on $otty)"
+        fi
+        rm -f "$STATE"
+    fi
+    rm -f /tmp/uartmode1 /tmp/uartmode2 /tmp/uartmode3 /tmp/uartmode4 /tmp/uartmode5 /tmp/uartmode6
+}
+
+stop_current
+
+if [ "$MODE" = "0" ]; then
+    log "mode 0 (none)"
+    exit 0
+fi
+
+TTY="$(find_tty)" || {
+    log "mode $MODE requested but no ttyS with iomem_base $UART_MMIO (core without de25_uart16550, or overlay without the serial node)"
+    echo "uartmode: no Amiga UART device on this core" >&2
+    exit 1
+}
+
+case "$MODE" in
+1)  # PPP — the Amiga dials nothing: pppd waits passively on the line (MiSTer's ppp_options)
+    OPTS=/media/fat/linux/ppp_options
+    [ -f "$OPTS" ] || OPTS=/etc/ppp/options.de25-amiga
+    IPS="$(cat /media/fat/linux/ppp_ips 2>/dev/null | tr -d '[:space:]')"
+    if [ -z "$IPS" ]; then
+        LOCAL="$(ip -4 -o addr show dev eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)"
+        [ -n "$LOCAL" ] && IPS="$LOCAL:${LOCAL%.*}.250"
+    fi
+    stty -F "$TTY" "$SPEED" raw -echo 2>/dev/null
+    setsid nohup pppd "$TTY" "$SPEED" nodetach file "$OPTS" ${IPS:+$IPS} >> "$LOG" 2>&1 &
+    PID=$!
+    sleep 0.5
+    kill -0 "$PID" 2>/dev/null || { log "pppd exited at once (see $LOG); options=$OPTS ips=$IPS"; exit 1; }
+    echo "1 $PID $TTY" > "$STATE"; touch /tmp/uartmode1
+    log "mode 1 PPP on $TTY @ $SPEED (pid $PID, ips ${IPS:-negotiated}, options $OPTS)"
+    ;;
+2)  # Console — a login prompt for the Amiga's terminal program, as upstream MiSTer (no autologin: user + password;
+    # the user logs in with a name and a password)
+    setsid nohup agetty -L -8 "$SPEED" "$(basename "$TTY")" vt100 >> "$LOG" 2>&1 &
+    PID=$!
+    sleep 0.3
+    kill -0 "$PID" 2>/dev/null || { log "agetty exited at once (see $LOG)"; exit 1; }
+    echo "2 $PID $TTY" > "$STATE"; touch /tmp/uartmode2
+    log "mode 2 console on $TTY @ $SPEED (pid $PID)"
+    ;;
+3|4|5|6)
+    if command -v midilink >/dev/null 2>&1; then
+        setsid nohup midilink "$MODE" >> "$LOG" 2>&1 &
+        PID=$!
+        echo "$MODE $PID $TTY" > "$STATE"; touch "/tmp/uartmode$MODE"
+        log "mode $MODE midilink on $TTY (pid $PID)"
+    else
+        log "mode $MODE needs midilink, which is not installed on this board (no marker written)"
+        echo "uartmode: MIDI/MidiLink modes need the midilink daemon (not built for the DE25 yet)" >&2
+        exit 1
+    fi
+    ;;
+*)
+    log "unknown mode '$MODE'"
+    exit 2
+    ;;
+esac
+exit 0

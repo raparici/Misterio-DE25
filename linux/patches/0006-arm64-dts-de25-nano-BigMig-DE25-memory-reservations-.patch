@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 22:00:00 +0000
+Subject: [PATCH 6/6] arm64: dts: de25-nano: BigMig-DE25 memory reservations,
+ MiSTer_fb node, SD at 25 MHz
+
+On Altera's own DE25-Nano device tree (socfpga-6.18.37-lts):
+
+- memory contract 3.0 of BigMig-DE25: Main's framebuffer block at
+  0x9b800000 (32 MB, no-map), the BigMig carveout at 0x9d800000 (552 MB,
+  no-map), the MiSTer_fb node on the first 8 MB of the framebuffer block
+  (no interrupt: the DE25 core has no vsync line to the HPS) -- as on 6.12;
+- max-frequency 25 MHz on the SD controller (cards wedged at 50 MHz) -- as
+  on 6.12;
+- the SD I/O voltage regulator on GPIO portb 3 disabled and dropped from the
+  mmc node (the bus is 3.3 V only, no-1-8-v; the line is the SoC devkit's,
+  not established for this board);
+- the QSPI flash node disabled (not exposed on 6.12 either);
+- the memory node states 2 GB at 0x80000000, as the 6.12 tree did;
+- watchdog1-4 enabled as in the 6.12 tree (only watchdog0 is armed).
+
+Ruben Aparicio (@raparici).
+---
+ .../dts/intel/socfpga_agilex5_de25_nano.dts   | 85 +++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/intel/socfpga_agilex5_de25_nano.dts b/arch/arm64/boot/dts/intel/socfpga_agilex5_de25_nano.dts
+index dfc0914d9fc6..d5ae36c4e75d 100644
+--- a/arch/arm64/boot/dts/intel/socfpga_agilex5_de25_nano.dts
++++ b/arch/arm64/boot/dts/intel/socfpga_agilex5_de25_nano.dts
+@@ -187,3 +187,88 @@ input@40001 {
+ 		};
+ 	};
+ };
++
++/*
++ * BigMig-DE25 (MiSTer on the DE25-Nano), memory contract 3.0.
++ * Ruben Aparicio (@raparici).
++ *
++ * Two ranges Linux must never map or allocate:
++ *  - 0x9b800000, 32 MB: Main's framebuffer block. MiSTer Main draws its
++ *    menu buffers here through /dev/mem, the ascal scaler in the fabric
++ *    reads them, and the first 8 MB are also /dev/fb0 (the node below).
++ *  - 0x9d800000, 552 MB: the BigMig carveout (the Amiga's memory, the
++ *    Emu68 JIT and the bare-metal A76 code, the RTG VRAM), owned by the
++ *    fabric and by bigmig_amp.ko, never by Linux.
++ * The memory node keeps the 2 GB the 6.12 device tree stated (the boot
++ * loader rewrites it either way).
++ */
++/ {
++	memory@80000000 {
++		reg = <0x0 0x80000000 0x0 0x80000000>;
++	};
++
++	reserved-memory {
++		framebuffer@9b800000 {
++			reg = <0x0 0x9b800000 0x0 0x2000000>;
++			no-map;
++		};
++
++		minimig_fastram@9d800000 {
++			reg = <0x0 0x9d800000 0x0 0x22800000>;
++			no-map;
++		};
++	};
++
++	/* The MiSTer frame reader framebuffer (drivers/video/fbdev/MiSTer_fb.c). */
++	mister-fb@9b800000 {
++		compatible = "MiSTer_fb";
++		reg = <0x0 0x9b800000 0x0 0x800000>;
++	};
++};
++
++/*
++ * The SD bus is capped at 25 MHz: at 50 MHz cards wedged ("Card stuck being
++ * busy"), measured on two cards. The I/O voltage stays 3.3 V (no-1-8-v), so
++ * the bus needs no switchable vqmmc regulator: the GPIO regulator this file
++ * inherits (portb 3, the same line as on the Agilex 5 SoC development kit) is
++ * disabled, because what that line drives on the DE25-Nano is not
++ * established, and the 6.12 kernel never touched it.
++ */
++&mmc {
++	max-frequency = <25000000>;
++	/delete-property/ vqmmc-supply;
++};
++
++&sd_io_1v8_reg {
++	status = "disabled";
++};
++
++/*
++ * No QSPI flash device: the flash holds the board's boot image and is never
++ * written from Linux on this project; the 6.12 device tree had no node for it.
++ */
++&qspi {
++	status = "disabled";
++};
++
++/*
++ * The other four HPS watchdogs enabled, as in the 6.12 device tree (Terasic
++ * enabled watchdog0-4; Altera only watchdog0). Only watchdog0 is armed (by
++ * systemd, through /dev/watchdog); the others are registered and idle, so
++ * the watchdog device numbering stays what it was on 6.12.
++ */
++&watchdog1 {
++	status = "okay";
++};
++
++&watchdog2 {
++	status = "okay";
++};
++
++&watchdog3 {
++	status = "okay";
++};
++
++&watchdog4 {
++	status = "okay";
++};

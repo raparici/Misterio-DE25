@@ -1,0 +1,24 @@
+[Unit]
+Description=BigMig DE25: Linux's IRQs and unbound kernel work on the A55s (cpu0, cpu1); the A76s are reserved
+# The DE25 CPU contract: everything that is Linux runs on the two Cortex-A55s and
+# Linux's scheduler shares them out; cpu2 is Emu68's M68K, cpu3 is for Emu68's PPC and the ARM half of our 3D
+# card. User space gets cpu0-1 from systemd itself (bm25-cpu-contract.conf: CPUAffinity=0-1, inherited by
+# every service and everything they start); this unit moves the rest: IRQs, unbound workqueues and the kernel
+# threads that may run anywhere (kthreadd, jbd2, kswapd...), all
+# in bm25-a55-pin.sh, which NetworkManager's dispatcher runs again after eth0 opens.
+# It does NOT offline the A76s: with cpu2+cpu3 offlined by PSCI at
+# boot, the core load that followed hung in the SDM ("timeout waiting for svc layer buffers", udev in D
+# state, a power cycle). The A76s stay online for Linux's firmware calls and run nothing of Linux's; the
+# BigMig loader offlines cpu2 for Emu68 as before, and cpu3 leaves Linux the day it gets a payload.
+# Board path: /etc/systemd/system/. Ruben Aparicio (@raparici).
+DefaultDependencies=no
+After=sysinit.target
+Before=de25-core-load.service mister-fb.service mister.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/bm25-a55-pin.sh
+
+[Install]
+WantedBy=multi-user.target

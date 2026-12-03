@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 19:40:25 +0100
+Subject: [PATCH 07/10] plat/intel: agilex5: program the HPS clocks the
+ DE25-Nano's speed grade is rated for
+
+The DE25-Nano's A5EB013BB23BE4SCS is speed grade 4 (Quartus 26.1.1's HPS "Bin4"): A76 up to 1400 MHz,
+A55 1250, DSU 933.33. The board's reference design sets all four cores to 800 MHz and the DSU to
+533.33, and the SPL programs that.
+
+bl31_platform_setup() now reprograms both PLLs once, on the boot core and before BL33, with the SPL's
+own sequence (U-Boot clk_basic_init) and Quartus's Bin4 plan: main 2800 MHz (c0 1400 A76, c2 933.33
+DSU, c3 400 NoC unchanged, c1 400 for EMAC-B whose counter keeps 80 MHz), peripheral 2500 MHz (c0 1250,
+now the A55s' source; c3 500 unchanged). Every clock a peripheral or the fabric uses keeps its
+frequency. It leaves the SPL's clocks alone unless it finds the tree it was computed from, puts them
+back if a PLL does not lock, and prints before and after at NOTICE.
+
+Signed-off-by: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+
+---
+ plat/intel/soc/agilex5/bl31_plat_setup.c      |   7 +
+ .../agilex5/include/agilex5_clock_manager.h   |   2 +
+ .../soc/agilex5/soc/agilex5_clock_manager.c   | 304 ++++++++++++++++++
+ 3 files changed, 313 insertions(+)
+
+diff --git a/plat/intel/soc/agilex5/bl31_plat_setup.c b/plat/intel/soc/agilex5/bl31_plat_setup.c
+index f6fa1d709..ddc54f8ce 100644
+--- a/plat/intel/soc/agilex5/bl31_plat_setup.c
++++ b/plat/intel/soc/agilex5/bl31_plat_setup.c
+@@ -19,6 +19,7 @@
+ #include <plat/common/platform.h>
+ 
+ #include "agilex5_cache.h"
++#include "agilex5_clock_manager.h"
+ #include "agilex5_power_manager.h"
+ #include "ccu/ncore_ccu.h"
+ #include "socfpga_dt.h"
+@@ -167,6 +168,12 @@ void bl31_platform_setup(void)
+ {
+ 	socfpga_delay_timer_init();
+ 
++	/*
++	 * bm25 (Ruben Aparicio (@raparici)): the rated HPS clocks, while this is
++	 * the only core running and before BL33; its timeouts read the system counter enabled above.
++	 */
++	bm25_clock_plan();
++
+ 	/* TODO: DTB not available */
+ 	// socfpga_dt_populate_gicv3_config(SOCFPGA_DTB_BASE, &plat_gicv3_gic_data);
+ 	// NOTICE("SOCFPGA: GIC GICD base address 0x%lx\n", plat_gicv3_gic_data.gicd_base);
+diff --git a/plat/intel/soc/agilex5/include/agilex5_clock_manager.h b/plat/intel/soc/agilex5/include/agilex5_clock_manager.h
+index 1165c9049..c51fb1955 100644
+--- a/plat/intel/soc/agilex5/include/agilex5_clock_manager.h
++++ b/plat/intel/soc/agilex5/include/agilex5_clock_manager.h
+@@ -303,6 +303,8 @@
+ 
+ int config_clkmgr_handoff(handoff *hoff_ptr);
+ uint32_t clkmgr_get_rate(uint32_t clk_id);
++/* bm25: this speed grade's rated HPS clocks, from BL31 on the boot core */
++void bm25_clock_plan(void);
+ 
+ /* PLL configuration data structure in power-down state */
+ typedef struct pll_cfg {
+diff --git a/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c b/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
+index 603aaf8f3..88e0a426a 100644
+--- a/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
++++ b/plat/intel/soc/agilex5/soc/agilex5_clock_manager.c
+@@ -5,6 +5,7 @@
+  * SPDX-License-Identifier: BSD-3-Clause
+  */
+ 
++#include <arch_helpers.h>
+ #include <assert.h>
+ #include <errno.h>
+ 
+@@ -654,3 +655,306 @@ unsigned int plat_get_syscnt_freq2(void)
+ {
+ 	return PLAT_SYS_COUNTER_FREQ_IN_TICKS;
+ }
++
++/*
++ * bm25 (Ruben Aparicio (@raparici)): the HPS clocks this part is rated for.
++ *
++ * The DE25-Nano's A5EB013BB23BE4SCS is speed grade 4, which Quartus 26.1.1's HPS IP calls "Bin4"
++ * (ip/altera/intel_hps/sm/hps/clock_manager.tcl, get_device_bin_freq: core2/core3 at most 1400 MHz,
++ * core0/core1 1250, DSU 933.33). Terasic's GHRD overrides all four cores to 800 MHz and the DSU to
++ * 533.33 (MPU_*_freq_override_mhz) and the SPL programs that handoff. We wanted a reliability
++ * pass at the rated clocks. This reprograms both PLLs once, on the boot core, before any other core or
++ * BL33 runs, with the SPL's own sequence (U-Boot clk-agilex5.c clk_basic_init(): boot mode, bypass, PLLs
++ * in reset, dividers and counters, power up, membus, clock slices, lock, out of bypass) and Quartus's
++ * own Bin3/Bin4 PLL plan:
++ *   main PLL 25 MHz x 112 = 2800: c0 /2 = 1400 (A76s), c1 /7 = 400 (only EMAC-B; its counter /5 keeps
++ *            80 MHz), c2 /3 = 933.33 (DSU), c3 /7 = 400 (NoC: L4, UART, SD, USB, watchdogs unchanged);
++ *   peri PLL 25 MHz x 100 = 2500: c0 /2 = 1250 (A55s: CORE01CTR now selects it), c1 /5 = 500,
++ *            c2 /125 = 20, c3 /5 = 500 (EMAC-A, PSI and the fabric's user clocks unchanged).
++ * Every clock a peripheral or the fabric uses keeps its frequency; only the CPUs and the DSU move.
++ * It leaves the SPL's clocks alone unless it finds exactly the tree it was computed from (read on the
++ * board), and puts that tree back if a PLL does not lock. Nothing is printed while the PLLs are
++ * bypassed: the UART's clock comes from the NoC then.
++ */
++#define BM25_PLLGLOB_MODCLKDIV_MASK	GENMASK_32(27, 24)
++#define BM25_PLLGLOB_MODCLKDIV(x)	(((x) << 24) & BM25_PLLGLOB_MODCLKDIV_MASK)
++#define BM25_FSM_TIMEOUT_US		10000U
++#define BM25_LOCK_TIMEOUT_US		20000U
++
++/* the ping-pong counters, in register order (EXTCNTRST at 0x24 is not one) */
++static const uint32_t bm25_ctr_off[] = {
++	CLKMGR_ALTERA_EMACACTR, CLKMGR_ALTERA_EMACBCTR, CLKMGR_ALTERA_EMACPTPCTR,
++	CLKMGR_ALTERA_GPIODBCTR, CLKMGR_ALTERA_S2FUSER0CTR, CLKMGR_ALTERA_S2FUSER1CTR,
++	CLKMGR_ALTERA_PSIREFCTR, CLKMGR_ALTERA_USB31CTR, CLKMGR_ALTERA_DSUCTR,
++	CLKMGR_ALTERA_CORE01CTR, CLKMGR_ALTERA_CORE23CTR, CLKMGR_ALTERA_CORE2CTR,
++	CLKMGR_ALTERA_CORE3CTR,
++};
++enum { BM25_EMACB = 1, BM25_DSU = 8, BM25_CORE01, BM25_CORE23, BM25_CORE2, BM25_CORE3, BM25_NCTR };
++
++/* the SPL's membus settings (U-Boot membus_pll[]); ATF BL2's source-synchronous mode is not in it */
++static const pll_cfg_t bm25_membus[] = {
++	{ CLKMGR_PLLCFG_OVRSHOOT_FREQ_LOCK, BIT(0), BIT(0) },
++	{ CLKMGR_PLLCFG_LOCK_SETTLE_TIME, BIT(0), BIT(0) },
++	{ CLKMGR_PLLCFG_DUTYCYCLE_CLKSLICE0, 0x4A, GENMASK(6, 0) },
++	{ CLKMGR_PLLCFG_DUTYCYCLE_CLKSLICE1, 0x4A, GENMASK(6, 0) },
++};
++
++struct bm25_clk {
++	uint32_t m_glob, m_fdbck, m_c[4], m_m, m_nocclk, m_nocdiv;
++	uint32_t p_glob, p_fdbck, p_c[4], p_m, p_emacctl, p_gpiodiv;
++	uint32_t ctr[BM25_NCTR];
++};
++
++static void bm25_clk_read(struct bm25_clk *c)
++{
++	/* PLLGLOB without power, reset and the lost-lock clear: the sequence sets those itself */
++	uint32_t glob_mask = ~(uint32_t)(CLKMGR_PLLGLOB_PD_MASK | CLKMGR_PLLGLOB_RST_MASK |
++					 CLKMGR_XPLLGLOB_CLR_LOSTLOCK_BYPASS);
++
++	c->m_glob = mmio_read_32(CLKMGR_MAINPLL(PLLGLOB)) & glob_mask;
++	c->m_fdbck = mmio_read_32(CLKMGR_MAINPLL(FDBCK));
++	c->m_c[0] = mmio_read_32(CLKMGR_MAINPLL(PLLC0)) & CLKMGR_PLLCX_DIV_MSK;
++	c->m_c[1] = mmio_read_32(CLKMGR_MAINPLL(PLLC1)) & CLKMGR_PLLCX_DIV_MSK;
++	c->m_c[2] = mmio_read_32(CLKMGR_MAINPLL(PLLC2)) & CLKMGR_PLLCX_DIV_MSK;
++	c->m_c[3] = mmio_read_32(CLKMGR_MAINPLL(PLLC3)) & CLKMGR_PLLCX_DIV_MSK;
++	c->m_m = mmio_read_32(CLKMGR_MAINPLL(PLLM));
++	c->m_nocclk = mmio_read_32(CLKMGR_MAINPLL(NOCCLK));
++	c->m_nocdiv = mmio_read_32(CLKMGR_MAINPLL(NOCDIV));
++
++	c->p_glob = mmio_read_32(CLKMGR_PERPLL(PLLGLOB)) & glob_mask;
++	c->p_fdbck = mmio_read_32(CLKMGR_PERPLL(FDBCK));
++	c->p_c[0] = mmio_read_32(CLKMGR_PERPLL(PLLC0)) & CLKMGR_PLLCX_DIV_MSK;
++	c->p_c[1] = mmio_read_32(CLKMGR_PERPLL(PLLC1)) & CLKMGR_PLLCX_DIV_MSK;
++	c->p_c[2] = mmio_read_32(CLKMGR_PERPLL(PLLC2)) & CLKMGR_PLLCX_DIV_MSK;
++	c->p_c[3] = mmio_read_32(CLKMGR_PERPLL(PLLC3)) & CLKMGR_PLLCX_DIV_MSK;
++	c->p_m = mmio_read_32(CLKMGR_PERPLL(PLLM));
++	c->p_emacctl = mmio_read_32(CLKMGR_PERPLL(EMACCTL));
++	c->p_gpiodiv = mmio_read_32(CLKMGR_PERPLL(GPIODIV));
++
++	for (unsigned int i = 0U; i < BM25_NCTR; i++) {
++		c->ctr[i] = mmio_read_32(CLKMGR_ALTERA_BASE + bm25_ctr_off[i]);
++	}
++}
++
++/* the tree the plan was computed from: Terasic's handoff as the SPL programs it */
++static int bm25_clk_plan(const struct bm25_clk *spl, struct bm25_clk *plan)
++{
++	if ((CLKMGR_PLLGLOB_PSRC(spl->m_glob) != CLKMGR_PLLGLOB_PSRC_EOSC1) ||
++	    (CLKMGR_PLLGLOB_PSRC(spl->p_glob) != CLKMGR_PLLGLOB_PSRC_EOSC1) ||
++	    (CLKMGR_PLLGLOB_REFCLKDIV(spl->m_glob) != 1U) ||
++	    (CLKMGR_PLLGLOB_REFCLKDIV(spl->p_glob) != 1U) ||
++	    (CLKMGR_PLLM_MDIV(spl->m_m) != 128U) || (CLKMGR_PLLM_MDIV(spl->p_m) != 120U) ||
++	    (spl->m_fdbck != 0U) || (spl->p_fdbck != 0U) ||
++	    (spl->m_c[0] != 4U) || (spl->m_c[1] != 4U) || (spl->m_c[2] != 6U) || (spl->m_c[3] != 8U) ||
++	    (spl->p_c[0] != 5U) || (spl->p_c[1] != 5U) || (spl->p_c[2] != 125U) || (spl->p_c[3] != 6U) ||
++	    (spl->ctr[BM25_EMACB] != 9U) || (spl->ctr[BM25_DSU] != 0U) ||
++	    (spl->ctr[BM25_CORE01] != 0U) || (spl->ctr[BM25_CORE23] != 0U) ||
++	    (spl->ctr[BM25_CORE2] != 0U) || (spl->ctr[BM25_CORE3] != 0U)) {
++		return -EINVAL;
++	}
++
++	*plan = *spl;
++	/* main 2800 MHz: the lowest MODCLKDIV with VCO/div <= 600 MHz is 5 (clock_manager.tcl get_modclkdiv) */
++	plan->m_glob = (spl->m_glob & ~BM25_PLLGLOB_MODCLKDIV_MASK) | BM25_PLLGLOB_MODCLKDIV(5U);
++	plan->m_m = (spl->m_m & ~CLKMGR_PLLM_MDIV_MASK) | 112U;
++	plan->m_c[0] = 2U;
++	plan->m_c[1] = 7U;
++	plan->m_c[2] = 3U;
++	plan->m_c[3] = 7U;
++	/* peripheral 2500 MHz: MODCLKDIV 5 as well */
++	plan->p_glob = (spl->p_glob & ~BM25_PLLGLOB_MODCLKDIV_MASK) | BM25_PLLGLOB_MODCLKDIV(5U);
++	plan->p_m = (spl->p_m & ~CLKMGR_PLLM_MDIV_MASK) | 100U;
++	plan->p_c[0] = 2U;
++	plan->p_c[1] = 5U;
++	plan->p_c[2] = 125U;
++	plan->p_c[3] = 5U;
++	/* EMAC-B from main c1: 400 / (4 + 1) = 80 MHz, as the SPL's 800 / (9 + 1) */
++	plan->ctr[BM25_EMACB] = 4U;
++	/* the A55s from the peripheral PLL's c0, undivided */
++	plan->ctr[BM25_CORE01] = CLKMGR_CLKSRC_PER << CLKMGR_CLKSRC_OFFSET;
++
++	return 0;
++}
++
++/*
++ * Deadlines on the system counter itself: socfpga_delay_timer's ops have no timeout_init_us()
++ * (timeout_init_us() would call a NULL pointer in a release build, where the assert is gone).
++ */
++static uint64_t bm25_deadline(uint32_t us)
++{
++	return read_cntpct_el0() + ((uint64_t)us * PLAT_SYS_COUNTER_FREQ_IN_MHZ);
++}
++
++static int bm25_wait_fsm(void)
++{
++	uint64_t end = bm25_deadline(BM25_FSM_TIMEOUT_US);
++
++	while (CLKMGR_STAT_BUSY(mmio_read_32(CLKMGR(STAT))) == CLKMGR_STAT_BUSY_E_BUSY) {
++		if (read_cntpct_el0() > end) {
++			return -ETIMEDOUT;
++		}
++	}
++
++	return 0;
++}
++
++static int bm25_wait_lock(void)
++{
++	uint64_t end = bm25_deadline(BM25_LOCK_TIMEOUT_US);
++	unsigned int stable = 0U;
++
++	/* as wait_pll_lock(): locked on five reads in a row */
++	while (stable < 5U) {
++		if ((mmio_read_32(CLKMGR(STAT)) & CLKMGR_STAT_ALLPLLLOCKED) == CLKMGR_STAT_ALLPLLLOCKED) {
++			stable++;
++		} else {
++			stable = 0U;
++		}
++		if (read_cntpct_el0() > end) {
++			return -ETIMEDOUT;
++		}
++	}
++
++	return 0;
++}
++
++static void bm25_membus_cfg(uint32_t pll_type)
++{
++	uint32_t rdata;
++
++	for (uint32_t i = 0; i < ARRAY_SIZE(bm25_membus); i++) {
++		(void)pll_source_sync_read(pll_type, bm25_membus[i].addr, &rdata,
++					   CLKMGR_MAX_RETRY_COUNT);
++		(void)pll_source_sync_config(pll_type, bm25_membus[i].addr,
++				((rdata & ~bm25_membus[i].mask) | bm25_membus[i].data),
++				CLKMGR_MAX_RETRY_COUNT);
++	}
++}
++
++/* the SPL's sequence, step for step; returns at the first step that does not complete */
++static int bm25_clk_apply(const struct bm25_clk *c)
++{
++	int ret;
++
++	/* boot mode: everything from the boot clock (the SPL left SWCTRLBTCLKEN/SEL set) */
++	mmio_setbits_32(CLKMGR(CTRL), CLKMGR_CTRL_BOOTMODE);
++	ret = bm25_wait_fsm();
++	if (ret != 0) {
++		return ret;
++	}
++
++	mmio_write_32(CLKMGR_MAINPLL(BYPASS), CLKMGR_MAINPLL_BYPASS_ALL);
++	ret = bm25_wait_fsm();
++	if (ret != 0) {
++		return ret;
++	}
++	mmio_write_32(CLKMGR_PERPLL(BYPASS), CLKMGR_PERPLL_BYPASS_ALL);
++	ret = bm25_wait_fsm();
++	if (ret != 0) {
++		return ret;
++	}
++
++	/* both PLLs in reset and powered down */
++	mmio_clrbits_32(CLKMGR_MAINPLL(PLLGLOB), CLKMGR_PLLGLOB_PD_MASK | CLKMGR_PLLGLOB_RST_MASK);
++	mmio_clrbits_32(CLKMGR_PERPLL(PLLGLOB), CLKMGR_PLLGLOB_PD_MASK | CLKMGR_PLLGLOB_RST_MASK);
++
++	/* powered, still held in reset, while the dividers are written */
++	mmio_write_32(CLKMGR_MAINPLL(PLLGLOB), c->m_glob | CLKMGR_PLLGLOB_PD_MASK);
++	mmio_write_32(CLKMGR_MAINPLL(FDBCK), c->m_fdbck);
++	mmio_write_32(CLKMGR_MAINPLL(VCOCALIB), calc_pll_vcocalibration(c->m_m, c->m_glob));
++	mmio_write_32(CLKMGR_MAINPLL(PLLC0), c->m_c[0]);
++	mmio_write_32(CLKMGR_MAINPLL(PLLC1), c->m_c[1]);
++	mmio_write_32(CLKMGR_MAINPLL(PLLC2), c->m_c[2]);
++	mmio_write_32(CLKMGR_MAINPLL(PLLC3), c->m_c[3]);
++	mmio_write_32(CLKMGR_MAINPLL(PLLM), c->m_m);
++	mmio_write_32(CLKMGR_MAINPLL(NOCCLK), c->m_nocclk);
++	mmio_write_32(CLKMGR_MAINPLL(NOCDIV), c->m_nocdiv);
++
++	mmio_write_32(CLKMGR_PERPLL(PLLGLOB), c->p_glob | CLKMGR_PLLGLOB_PD_MASK);
++	mmio_write_32(CLKMGR_PERPLL(FDBCK), c->p_fdbck);
++	mmio_write_32(CLKMGR_PERPLL(VCOCALIB), calc_pll_vcocalibration(c->p_m, c->p_glob));
++	mmio_write_32(CLKMGR_PERPLL(PLLC0), c->p_c[0]);
++	mmio_write_32(CLKMGR_PERPLL(PLLC1), c->p_c[1]);
++	mmio_write_32(CLKMGR_PERPLL(PLLC2), c->p_c[2]);
++	mmio_write_32(CLKMGR_PERPLL(PLLC3), c->p_c[3]);
++	mmio_write_32(CLKMGR_PERPLL(PLLM), c->p_m);
++	mmio_write_32(CLKMGR_PERPLL(EMACCTL), c->p_emacctl);
++	mmio_write_32(CLKMGR_PERPLL(GPIODIV), c->p_gpiodiv);
++
++	for (unsigned int i = 0U; i < BM25_NCTR; i++) {
++		mmio_write_32(CLKMGR_ALTERA_BASE + bm25_ctr_off[i], c->ctr[i]);
++	}
++
++	/* out of reset, powered up, membus, clock slices on */
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLGLOB), CLKMGR_PLLGLOB_PD_MASK | CLKMGR_PLLGLOB_RST_MASK);
++	mmio_setbits_32(CLKMGR_PERPLL(PLLGLOB), CLKMGR_PLLGLOB_PD_MASK | CLKMGR_PLLGLOB_RST_MASK);
++	bm25_membus_cfg(CLKMGR_MAINPLL_TYPE);
++	bm25_membus_cfg(CLKMGR_PERPLL_TYPE);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLC0), CLKMGR_MAINPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLC1), CLKMGR_MAINPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLC2), CLKMGR_MAINPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLC3), CLKMGR_MAINPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_PERPLL(PLLC0), CLKMGR_PERPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_PERPLL(PLLC1), CLKMGR_PERPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_PERPLL(PLLC2), CLKMGR_PERPLL_PLLCX_EN);
++	mmio_setbits_32(CLKMGR_PERPLL(PLLC3), CLKMGR_PERPLL_PLLCX_EN);
++
++	ret = bm25_wait_lock();
++	if (ret != 0) {
++		return ret;
++	}
++
++	mmio_write_32(CLKMGR_MAINPLL(LOSTLOCK), CLKMGR_XPLL_LOSTLOCK_BYPASSCLEAR);
++	mmio_write_32(CLKMGR_PERPLL(LOSTLOCK), CLKMGR_XPLL_LOSTLOCK_BYPASSCLEAR);
++	mmio_setbits_32(CLKMGR_MAINPLL(PLLGLOB), CLKMGR_XPLLGLOB_CLR_LOSTLOCK_BYPASS);
++	mmio_setbits_32(CLKMGR_PERPLL(PLLGLOB), CLKMGR_XPLLGLOB_CLR_LOSTLOCK_BYPASS);
++
++	mmio_write_32(CLKMGR_MAINPLL(BYPASS), 0U);
++	ret = bm25_wait_fsm();
++	if (ret != 0) {
++		return ret;
++	}
++	mmio_write_32(CLKMGR_PERPLL(BYPASS), 0U);
++	ret = bm25_wait_fsm();
++	if (ret != 0) {
++		return ret;
++	}
++
++	mmio_write_32(CLKMGR(INTRCLR), CLKMGR_INTRCLR_MAINLOCKLOST | CLKMGR_INTRCLR_PERLOCKLOST);
++	mmio_clrbits_32(CLKMGR_ALTERA(EXTCNTRST), CLKMGR_ALTERA_EXTCNTRST_ALLCNTRST);
++
++	mmio_clrbits_32(CLKMGR(CTRL), CLKMGR_CTRL_BOOTMODE);
++	return bm25_wait_fsm();
++}
++
++void bm25_clock_plan(void)
++{
++	struct bm25_clk spl, plan, now;
++	int ret;
++
++	bm25_clk_read(&spl);
++	if (bm25_clk_plan(&spl, &plan) != 0) {
++		NOTICE("bm25: clock plan NOT applied, unexpected SPL tree: main M %u c %u/%u/%u/%u, "
++		       "peri M %u c %u/%u/%u/%u, CORE01CTR %x\n",
++		       CLKMGR_PLLM_MDIV(spl.m_m), spl.m_c[0], spl.m_c[1], spl.m_c[2], spl.m_c[3],
++		       CLKMGR_PLLM_MDIV(spl.p_m), spl.p_c[0], spl.p_c[1], spl.p_c[2], spl.p_c[3],
++		       spl.ctr[BM25_CORE01]);
++		return;
++	}
++
++	NOTICE("bm25: clock plan: A76 800->1400, A55 800->1250, DSU 533->933 MHz\n");
++	ret = bm25_clk_apply(&plan);
++	if (ret != 0) {
++		int back = bm25_clk_apply(&spl);
++
++		NOTICE("bm25: clock plan FAILED (%d); the SPL's clocks put back (%d)\n", ret, back);
++		return;
++	}
++
++	bm25_clk_read(&now);
++	NOTICE("bm25: clocks now main M %u c %u/%u/%u/%u, peri M %u c %u/%u/%u/%u, CORE01CTR %x, "
++	       "STAT %x\n",
++	       CLKMGR_PLLM_MDIV(now.m_m), now.m_c[0], now.m_c[1], now.m_c[2], now.m_c[3],
++	       CLKMGR_PLLM_MDIV(now.p_m), now.p_c[0], now.p_c[1], now.p_c[2], now.p_c[3],
++	       now.ctr[BM25_CORE01], mmio_read_32(CLKMGR(STAT)));
++}

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boon Khai Ng <boon.khai.ng@altera.com>
+Date: Wed, 28 May 2025 17:57:09 +0800
+Subject: [PATCH 04/10] fix(intel): remove wfi polling when performing cpu on
+
+Polling the WFI status produces vague result as
+the secondary CPU will keep changing it's states.
+
+Removing the polling WFI code as this will cause
+polling timeout since the CPU state is uncertain.
+
+The CPU ON function will still work by removing this
+check.
+
+Change-Id: I1bb556a83ca16e122dfa35343de3e7cc39c5b678
+Signed-off-by: Boon Khai Ng <boon.khai.ng@altera.com>
+Signed-off-by: Jit Loon Lim <jit.loon.lim@altera.com>
+(cherry picked from commit 53791e82a9c98cea08b0e9239d0c12a380859133)
+
+---
+ plat/intel/soc/agilex5/bl31_plat_setup.c               | 9 ---------
+ plat/intel/soc/agilex5/include/agilex5_power_manager.h | 6 ------
+ 2 files changed, 15 deletions(-)
+
+diff --git a/plat/intel/soc/agilex5/bl31_plat_setup.c b/plat/intel/soc/agilex5/bl31_plat_setup.c
+index 8e49f0477..f6fa1d709 100644
+--- a/plat/intel/soc/agilex5/bl31_plat_setup.c
++++ b/plat/intel/soc/agilex5/bl31_plat_setup.c
+@@ -323,15 +323,6 @@ void bl31_plat_reset_secondary_cpu(unsigned int cpu_id)
+ 		break;
+ 	}
+ 
+-	/* Poll for CPU WFI */
+-	SOCFPGA_POLL(!((AGX5_PWRMGR_CPU_CORE_IN_STRRUN_STS(
+-		     mmio_read_32(SOCFPGA_SYSMGR(BOOT_SCRATCH_WARM_9))) &
+-		     mask) == 0), AGX5_PWRMGR_CPU_POLL_COUNT,
+-		     AGX5_PWRMGR_CPU_DELAY_10_US, udelay, ret);
+-
+-	if (ret != 0)
+-		ERROR("BL31: %s: Timeout when polling CPU for WFI\n", __func__);
+-
+ 	/* PSTATE = 0, RUN_PCH = 1 */
+ 	mmio_write_32(pwrctlr_addr, AGX5_PWRMGR_CPU_RUN_PCH(1));
+ 
+diff --git a/plat/intel/soc/agilex5/include/agilex5_power_manager.h b/plat/intel/soc/agilex5/include/agilex5_power_manager.h
+index e084c7299..4d15bd507 100644
+--- a/plat/intel/soc/agilex5/include/agilex5_power_manager.h
++++ b/plat/intel/soc/agilex5/include/agilex5_power_manager.h
+@@ -52,12 +52,6 @@
+ #define AGX5_PWRMGR_CPU_SINGLE_FSM_STATE(x)			(((x) & 0x3fc) >> 2)
+ #define AGX5_PWRMGR_CPU_PROG_CPU_ON_STATE			0x10
+ 
+-/* Boot Scratch Warm 9 Register, core status
+- * stored in bit 11:8 masking with 0xf00
+- * to get the field
+- */
+-#define AGX5_PWRMGR_CPU_CORE_IN_STRRUN_STS(x)			(((x) & 0xf00) >> 8)
+-
+ /* APS */
+ #define AGX5_PWRMGR_APS_FWENCTL					0x38
+ #define AGX5_PWRMGR_APS_PGENCTL					0x3C

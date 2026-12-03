@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:24:23 +0200
+Subject: [PATCH 06/10] plat/intel: agilex5: retry a refused FPGA
+ reconfiguration and say so on the console
+
+On Agilex 5 intel_fpga_config_start() asks the SDM to isolate the fabric (FPGA_CONFIG_COMP) before
+MBOX_RECONFIG. When the SDM refused the RECONFIG, the SMC returned STATUS_ERROR with the isolation in
+place and nothing on the console; the HPS console, SD and Ethernet leave through the fabric I/O, so the
+board went silent until a power cycle. Retry CANCEL+RECONFIG up to 4 times, 100 ms apart, and print
+every refusal (and a failed FPGA_CONFIG_COMP) at NOTICE level.
+
+Signed-off-by: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+
+---
+ plat/intel/soc/common/socfpga_sip_svc.c | 47 ++++++++++++++++++-------
+ 1 file changed, 35 insertions(+), 12 deletions(-)
+
+diff --git a/plat/intel/soc/common/socfpga_sip_svc.c b/plat/intel/soc/common/socfpga_sip_svc.c
+index 288baffb2..91c3171ac 100644
+--- a/plat/intel/soc/common/socfpga_sip_svc.c
++++ b/plat/intel/soc/common/socfpga_sip_svc.c
+@@ -9,6 +9,7 @@
+ #include <assert.h>
+ #include <common/debug.h>
+ #include <common/runtime_svc.h>
++#include <drivers/delay_timer.h>
+ #include <lib/mmio.h>
+ #include <tools_share/uuid.h>
+ 
+@@ -217,6 +218,8 @@ static int intel_fpga_config_completed_write(uint32_t *completed_addr,
+ 	return status;
+ }
+ 
++#define BM25_RECONFIG_ATTEMPTS	4
++
+ static int intel_fpga_config_start(uint32_t flag)
+ {
+ 	uint32_t argument = 0x1;
+@@ -235,6 +238,8 @@ static int intel_fpga_config_start(uint32_t flag)
+ 
+ 	if (status < 0) {
+ 		INFO("SOCFPGA: Isolation for FPGA configuration complete is not executed\n");
++		/* bm25 (Ruben Aparicio (@raparici)): visible in a release build */
++		NOTICE("bm25: FPGA_CONFIG_COMP failed, status %d\n", status);
+ 	}
+ #endif
+ 
+@@ -254,18 +259,36 @@ static int intel_fpga_config_start(uint32_t flag)
+ 	intel_smmu_hps_remapper_init(0U);
+ #endif
+ 
+-	mailbox_clear_response();
+-
+-	mailbox_send_cmd(MBOX_JOB_ID, MBOX_CMD_CANCEL, NULL, 0U,
+-			CMD_CASUAL, NULL, NULL);
+-
+-	status = mailbox_send_cmd(MBOX_JOB_ID, MBOX_RECONFIG, &argument, size,
+-			CMD_CASUAL, response, &resp_len);
+-
+-	if (status < 0) {
+-		bridge_disable = false;
+-		request_type = NO_REQUEST;
+-		return INTEL_SIP_SMC_STATUS_ERROR;
++	/*
++	 * bm25 (Ruben Aparicio (@raparici)): retry a refused RECONFIG.
++	 * On Agilex 5 FPGA_CONFIG_COMP above has already asked the SDM to isolate the fabric,
++	 * and (inference) only a configuration that completes lifts the isolation again. The HPS
++	 * console, SD card and Ethernet reach their pins through the fabric I/O, so one refused
++	 * RECONFIG left the board deaf and dumb until a power cycle (once, after
++	 * an OSD Reboot). Upstream gives up at once and says nothing in a release build.
++	 */
++	for (int attempt = 1; ; attempt++) {
++		mailbox_clear_response();
++
++		mailbox_send_cmd(MBOX_JOB_ID, MBOX_CMD_CANCEL, NULL, 0U,
++				CMD_CASUAL, NULL, NULL);
++
++		resp_len = ARRAY_SIZE(response);
++		status = mailbox_send_cmd(MBOX_JOB_ID, MBOX_RECONFIG, &argument, size,
++				CMD_CASUAL, response, &resp_len);
++		if (status >= 0) {
++			if (attempt > 1) {
++				NOTICE("bm25: RECONFIG accepted on attempt %d\n", attempt);
++			}
++			break;
++		}
++		NOTICE("bm25: RECONFIG refused, status %d, attempt %d\n", status, attempt);
++		if (attempt == BM25_RECONFIG_ATTEMPTS) {
++			bridge_disable = false;
++			request_type = NO_REQUEST;
++			return INTEL_SIP_SMC_STATUS_ERROR;
++		}
++		mdelay(100U);
+ 	}
+ 
+ 	max_blocks = response[0];

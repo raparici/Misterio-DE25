@@ -1,0 +1,4 @@
+# The vendor kernel the DE25-Nano's Linux is built from (Terasic's Agilex 5 tree, Linux 6.12.11, GPL-2.0).
+https://github.com/terasic/linux-socfpga de25_nano_revA_v1.0 d7d192a9ddd955fe206aa350afed8f82e368a74c
+# Where the MiSTer pieces in patches/0001 and 0002 come from (public, GPL-2.0).
+https://github.com/MiSTer-devel/Linux-Kernel_MiSTer MiSTer-v6.18 9fcb1cb21313ec1b5b601d3945ffa6f604ccaf49

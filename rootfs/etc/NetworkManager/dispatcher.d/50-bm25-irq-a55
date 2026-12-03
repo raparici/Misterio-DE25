@@ -1,0 +1,11 @@
+#!/bin/sh
+# The DE25 CPU contract: everything that is Linux runs on the two
+# Cortex-A55s (cpu0, cpu1); the A76s are reserved (cpu2 = Emu68's M68K, cpu3 = Emu68's PPC / our 3D card).
+# bm25-a76-reserve.service moves every IRQ to cpu0-1 at sysinit, but eth0's (stmmac) per-queue IRQs do not
+# exist yet then: the driver requests them when the interface opens and pins queue N to cpu N % 4 with an
+# affinity hint, so rx/tx 2,3,6,7 land on the A76s. NetworkManager runs this after
+# every activation, which follows each open; the hint stays a hint, the affinity goes back to the A55s.
+# Board path: /etc/NetworkManager/dispatcher.d/50-bm25-irq-a55 (root:root 0755).
+# Ruben Aparicio (@raparici).
+[ "$2" = up ] || exit 0
+exec /usr/local/sbin/bm25-a55-pin.sh

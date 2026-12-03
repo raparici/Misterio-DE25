@@ -1,0 +1,17 @@
+[Unit]
+Description=Load the default core into the FPGA at boot
+# /etc/de25-default-core names the core; with none set, BigMig is loaded. /etc/de25-next-core,
+# when present, is loaded once instead (de25-load-core removes the request before loading).
+# Cold boot: the QSPI image configures only the HPS periphery, so this streams the core.
+# Warm boot: the same load again (about 2 s): one code path.
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Before=mister-fb.service mister.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'c=$$(head -n1 /etc/de25-default-core 2>/dev/null | tr -d "[:space:]"); exec /usr/local/bin/de25-load-core --boot "$${c:-BigMig}"'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

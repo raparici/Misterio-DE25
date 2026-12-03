@@ -1,0 +1,39 @@
+# config-fragment -- the Misterio-DE25 kernel options on top of Terasic's de25-nano.config (linux-socfpga d7d192a9).
+# Merged by build.sh with scripts/kconfig/merge_config.sh, then olddefconfig.
+# Ruben Aparicio (@raparici).
+
+# The FPGA manager stack built in: cores are loaded from Linux through a DT overlay (fpga-region + bridges), at boot
+# before any module could be loaded.
+CONFIG_FPGA_BRIDGE=y
+CONFIG_FPGA_MGR_STRATIX10_SOC=y
+CONFIG_FPGA_REGION=y
+CONFIG_OF_FPGA_REGION=y
+
+# MiSTer Main's framebuffer (/dev/fb0, /sys/module/MiSTer_fb/parameters/mode).
+CONFIG_FB_MISTER=y
+
+# Input as MiSTer Main expects it: mousedev (Main reads /dev/input/mouseN), joydev, uinput (Main's virtual
+# keyboard), hidraw/uhid, and the common game pads.
+CONFIG_INPUT_MOUSEDEV=y
+# CONFIG_INPUT_MOUSEDEV_PSAUX is not set
+CONFIG_INPUT_MOUSEDEV_SCREEN_X=1024
+CONFIG_INPUT_MOUSEDEV_SCREEN_Y=768
+CONFIG_INPUT_JOYDEV=y
+CONFIG_INPUT_UINPUT=y
+CONFIG_INPUT_JOYSTICK=y
+CONFIG_JOYSTICK_XPAD=m
+CONFIG_JOYSTICK_XPAD_FF=y
+CONFIG_JOYSTICK_XPAD_LEDS=y
+CONFIG_HIDRAW=y
+CONFIG_UHID=y
+CONFIG_HID_GOOGLE_STADIA_FF=m
+CONFIG_HID_NINTENDO=m
+CONFIG_NINTENDO_FF=y
+CONFIG_HID_PLAYSTATION=m
+CONFIG_PLAYSTATION_FF=y
+CONFIG_HID_SONY=m
+CONFIG_SONY_FF=y
+
+# exFAT USB sticks (mainline driver).
+CONFIG_EXFAT_FS=y
+CONFIG_EXFAT_DEFAULT_IOCHARSET="utf8"

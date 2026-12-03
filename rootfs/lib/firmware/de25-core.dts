@@ -1,0 +1,45 @@
+/dts-v1/;
+/plugin/;
+/*
+ * de25-core.dts — the core overlay the DE25 unicore loader applies (de25-load-core, and Main's
+ * fpga_load_rbf_de25_plain): configfs overlay -> fpga-region programs /lib/firmware/de25-core.rbf,
+ * then populates the child devices below.
+ *
+ * Ruben Aparicio (@raparici) — with the Amiga UART.
+ * Build with  dtc -I dts -O dtb -o de25-core.dtbo de25-core.dts
+ *
+ * serial@20010300 is de25_uart16550.sv behind the LW H2F bridge (de25_lwh2f_periph.sv,
+ * offset 0x1_0300 of the 0x2000_0000 window). ns16550a => Linux's built-in 8250 driver, the same
+ * one that runs the console; it registers as the next free ttyS (ttyS1 today) and
+ * /usr/local/bin/uartmode resolves the name from sysfs rather than assuming it. No `interrupts`
+ * on purpose: the generated qsys_top_min exports no F2H IRQ line, and the 8250 core polls a
+ * port without one ("timer-based system"). `ranges;` (empty = identity) is what makes the
+ * child's reg translatable: the base fpga-region node has address/size cells but no ranges.
+ * clock-frequency is the 100 MHz qsys clock de25_lwh2f_periph runs on; Linux derives the 16550
+ * divisor from it (115200 -> 54, 0.47 % high; 31250 MIDI -> 200 exact).
+ *
+ * A core WITHOUT the UART (an older .rbf) still loads with this overlay: the 8250 driver binds
+ * to a register block that reads as zeros and nobody opens it. Harmless.
+ */
+/ {
+	fragment@0 {
+		target-path = "/fpga-region";
+		__overlay__ {
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			firmware-name = "de25-core.rbf";
+
+			amiga_uart: serial@20010300 {
+				compatible = "ns16550a";
+				reg = <0x0 0x20010300 0x0 0x20>;
+				reg-shift = <2>;
+				reg-io-width = <4>;
+				clock-frequency = <100000000>;
+				fifo-size = <128>;
+				no-loopback-test;
+				status = "okay";
+			};
+		};
+	};
+};

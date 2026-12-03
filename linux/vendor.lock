@@ -1,0 +1,4 @@
+# The vendor kernel the DE25-Nano's Linux is built from (Altera's linux-socfpga, 6.18.37 LTS line, GPL-2.0).
+https://github.com/altera-fpga/linux-socfpga socfpga-6.18.37-lts 0c0e456cdde08783d0a56ef593af45899f5d11af
+# Where the MiSTer pieces in patches/0001 and 0003 come from (public, GPL-2.0).
+https://github.com/MiSTer-devel/Linux-Kernel_MiSTer MiSTer-v6.18 2917c67b8d70df39c7b4992543597bdf0ae3340c

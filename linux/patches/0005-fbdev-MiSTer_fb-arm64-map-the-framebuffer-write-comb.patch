@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruben Aparicio (@raparici) <4348748+raparici@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 23:00:00 +0100
+Subject: [PATCH 5/6] fbdev: MiSTer_fb: arm64: map the framebuffer
+ write-combined
+
+arm64 has no write-through mapping: memremap(MEMREMAP_WT) falls back to a
+Device mapping, and the memset() in mode_set() (DC ZVA) took an alignment
+fault the first time Main wrote /sys/module/MiSTer_fb/parameters/mode
+(Oops 0x96000061 in __memset, seen on the DE25-Nano). Map it with
+MEMREMAP_WC (Normal non-cacheable) on arm64.
+
+Ruben Aparicio (@raparici).
+---
+ drivers/video/fbdev/MiSTer_fb.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/video/fbdev/MiSTer_fb.c b/drivers/video/fbdev/MiSTer_fb.c
+index 83c565da8415..3dffe2f765fe 100644
+--- a/drivers/video/fbdev/MiSTer_fb.c
++++ b/drivers/video/fbdev/MiSTer_fb.c
+@@ -267,7 +267,18 @@ static int fb_probe(struct platform_device *pdev)
+ 	if (!fbdev->fb_res) return -ENODEV;
+ 
+ 	/* MiSTer: memremap() returns NULL on failure, never an ERR_PTR */
++#ifdef CONFIG_ARM64
++	/*
++	 * arm64 has no write-through mapping: MEMREMAP_WT becomes a Device
++	 * mapping, where the memset() of mode_set() (DC ZVA) and the sys_*
++	 * drawing helpers (unaligned accesses) fault. Write-combine is Normal
++	 * non-cacheable memory: plain C accesses are allowed, and the writes
++	 * still reach DDR for the scaler, uncached.
++	 */
++	fbdev->fb_base = memremap(fbdev->fb_res->start, resource_size(fbdev->fb_res), MEMREMAP_WC);
++#else
+ 	fbdev->fb_base = memremap(fbdev->fb_res->start, resource_size(fbdev->fb_res), MEMREMAP_WT);
++#endif
+ 	if (!fbdev->fb_base)
+ 	{
+ 		dev_err(&pdev->dev, "memremap fb failed\n");
